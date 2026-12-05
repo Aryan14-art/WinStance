@@ -1,9 +1,20 @@
 let state = null;
 let cleanerFilter24h = false;
+let cleanerCategory = "All";
+let cleanerPage = 1;
+const CLEANER_PAGE_SIZE = 100;
 let inspectedCleanerId = null;
 let pollInFlight = false;
 let pollTimerId = null;
-const selectedCleanerIds = new Set();
+const selectedCleanerMap = new Map();
+
+function escapeHtml(str) {
+  return String(str ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
 
 function formatBytes(bytes) {
   if (bytes < 1024) return `${bytes} B`;
@@ -330,16 +341,15 @@ function renderStorage(data) {
 }
 
 function getVisibleCleanerItems() {
-  if (!state?.cleaner?.items) return [];
-  return cleanerFilter24h
-    ? state.cleaner.items.filter((item) => item.older_than_24h)
-    : state.cleaner.items;
+  return state?.cleaner?.items || [];
 }
 
 function renderCleanerDetails() {
   const metaEl = document.getElementById("detail-meta");
   const pathEl = document.getElementById("detail-path");
-  const item = state?.cleaner?.items?.find((i) => i.id === inspectedCleanerId);
+  const item =
+    getVisibleCleanerItems().find((i) => i.id === inspectedCleanerId) ||
+    selectedCleanerMap.get(inspectedCleanerId);
 
   if (!item) {
     metaEl.textContent = "Click any row to inspect its full path";
@@ -358,48 +368,145 @@ function syncSelectAllCheckbox(visibleItems) {
     chkAll.indeterminate = false;
     return;
   }
-  const checkedCount = visibleItems.filter((i) => selectedCleanerIds.has(i.id)).length;
+  const checkedCount = visibleItems.filter((i) => selectedCleanerMap.has(i.id)).length;
   chkAll.checked = checkedCount === visibleItems.length;
   chkAll.indeterminate = checkedCount > 0 && checkedCount < visibleItems.length;
 }
 
 function updateSelectionSummary() {
-  const allItems = state?.cleaner?.items || [];
-  const selectedItems = allItems.filter((i) => selectedCleanerIds.has(i.id));
-  const totalBytes = selectedItems.reduce((sum, i) => sum + i.size_bytes, 0);
+  let totalBytes = 0;
+  for (const item of selectedCleanerMap.values()) {
+    totalBytes += item.size_bytes || 0;
+  }
+  const count = selectedCleanerMap.size;
 
   document.getElementById("cleaner-selected-summary").textContent =
-    `Selected: ${selectedItems.length} ${selectedItems.length === 1 ? "file" : "files"} (${formatBytes(totalBytes)})`;
+    `Selected: ${count} ${count === 1 ? "file" : "files"} (${formatBytes(totalBytes)})`;
 
   const btn = document.getElementById("btn-delete-selected");
-  btn.textContent = `Move to Bin (${selectedItems.length})`;
-  btn.disabled = selectedItems.length === 0;
+  btn.textContent = `Move to Bin (${count})`;
+  // Stage 4 is strictly scan-only: Move to Bin remains disabled in UI and backend
+  btn.disabled = true;
 
   syncSelectAllCheckbox(getVisibleCleanerItems());
 }
 
+function renderCategoryPills(cleaner) {
+  const pillsEl = document.getElementById("cleaner-category-pills");
+  const totals = cleaner.category_totals || [];
+  if (!cleaner.scanned || !totals.length) {
+    pillsEl.classList.add("hidden");
+    pillsEl.innerHTML = "";
+    return;
+  }
+
+  pillsEl.classList.remove("hidden");
+  pillsEl.innerHTML = totals
+    .map((c) => {
+      const activeCls = c.category === cleanerCategory ? "active" : "";
+      return `<button type="button" class="cat-pill ${activeCls}" data-cat="${escapeHtml(c.category)}">${escapeHtml(c.category)} (${c.count.toLocaleString()} · ${formatBytes(c.bytes)})</button>`;
+    })
+    .join("");
+
+  pillsEl.querySelectorAll(".cat-pill").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      cleanerCategory = btn.dataset.cat;
+      loadCleanerPage(1);
+    });
+  });
+}
+
+function renderBrowserWarning(cleaner) {
+  const warnEl = document.getElementById("cleaner-browser-warn");
+  const running = cleaner.running_browsers || [];
+  if (!running.length) {
+    warnEl.classList.add("hidden");
+    warnEl.textContent = "";
+    return;
+  }
+  warnEl.classList.remove("hidden");
+  warnEl.textContent =
+    `Running browser warning: ${running.join(", ")} ${running.length === 1 ? "is" : "are"} currently open — active cache files may be in use until closed.`;
+}
+
+function renderScannedFoldersModal(cleaner) {
+  const folders = cleaner.scanned_folders || [];
+  const btnFolders = document.getElementById("btn-view-folders");
+  btnFolders.textContent = `Scanned Folders (${folders.length})`;
+  btnFolders.disabled = !cleaner.scanned || folders.length === 0;
+
+  const listEl = document.getElementById("folders-modal-list");
+  if (!folders.length) {
+    listEl.innerHTML = `<div class="muted small">Run a scan to view the exact scanned folders.</div>`;
+    return;
+  }
+  listEl.innerHTML = folders
+    .map(
+      (f) => `
+      <div class="bin-item">
+        <div class="min-w-0">
+          <div><span class="badge-muted">${escapeHtml(f.category)}</span></div>
+          <div class="muted small" style="word-break: break-all; margin-top: 3px; user-select: text;">${escapeHtml(f.path)}</div>
+        </div>
+      </div>
+    `
+    )
+    .join("");
+}
+
 function renderCleaner(data) {
   const cleaner = data.cleaner;
-  document.getElementById("cleaner-mode-label").textContent = cleaner.mode;
-  document.getElementById("btn-empty-bin").textContent = `View Recycle Bin (${cleaner.recycle_bin_count})`;
+  cleanerPage = cleaner.page || 1;
+
+  const labelEl = document.getElementById("cleaner-mode-label");
+  if (cleaner.scanned) {
+    const total = cleaner.total_files ?? 0;
+    const sizeText = formatBytes(cleaner.total_bytes || 0);
+    const skipNote = cleaner.skipped_reparse
+      ? ` · Skipped ${cleaner.skipped_reparse} links/junctions`
+      : "";
+    labelEl.textContent = `Scanned ${total.toLocaleString()} files (${sizeText})${skipNote} · Deletion disabled`;
+  } else {
+    labelEl.textContent = cleaner.mode;
+  }
+
+  document.getElementById("btn-empty-bin").textContent =
+    `View Recycle Bin (${cleaner.recycle_bin_count || 0})`;
+
+  renderBrowserWarning(cleaner);
+  renderCategoryPills(cleaner);
+  renderScannedFoldersModal(cleaner);
 
   const visibleItems = getVisibleCleanerItems();
   const tbody = document.getElementById("cleaner-tbody");
-  tbody.innerHTML = visibleItems
-    .map((item) => {
-      const checked = selectedCleanerIds.has(item.id) ? "checked" : "";
-      const rowCls = item.id === inspectedCleanerId ? "row-inspected" : "";
-      return `
-        <tr class="${rowCls}" data-id="${item.id}">
-          <td><input type="checkbox" class="cleaner-chk" data-id="${item.id}" ${checked} /></td>
-          <td><span class="badge-muted">${item.category}</span></td>
-          <td class="path-cell" title="${item.path}">${item.path}</td>
-          <td style="text-align:right;">${formatBytes(item.size_bytes)}</td>
-          <td style="text-align:right; color: var(--text-secondary);">${item.modified}</td>
-        </tr>
-      `;
-    })
-    .join("");
+  if (!visibleItems.length) {
+    const emptyMsg = cleaner.scanned
+      ? "No files match this filter."
+      : "Click Scan to inspect User Temp and Browser Cache folders (nothing is pre-selected).";
+    tbody.innerHTML = `
+      <tr>
+        <td colspan="5" style="text-align:center; padding: 24px 12px; color: var(--text-muted);">
+          ${emptyMsg}
+        </td>
+      </tr>
+    `;
+  } else {
+    tbody.innerHTML = visibleItems
+      .map((item) => {
+        const checked = selectedCleanerMap.has(item.id) ? "checked" : "";
+        const rowCls = item.id === inspectedCleanerId ? "row-inspected" : "";
+        return `
+          <tr class="${rowCls}" data-id="${escapeHtml(item.id)}">
+            <td><input type="checkbox" class="cleaner-chk" data-id="${escapeHtml(item.id)}" ${checked} /></td>
+            <td><span class="badge-muted">${escapeHtml(item.category)}</span></td>
+            <td class="path-cell" title="${escapeHtml(item.path)}">${escapeHtml(item.path)}</td>
+            <td style="text-align:right;">${formatBytes(item.size_bytes)}</td>
+            <td style="text-align:right; color: var(--text-secondary);">${escapeHtml(item.modified)}</td>
+          </tr>
+        `;
+      })
+      .join("");
+  }
 
   tbody.querySelectorAll("tr[data-id]").forEach((row) => {
     row.addEventListener("click", (e) => {
@@ -412,34 +519,62 @@ function renderCleaner(data) {
   tbody.querySelectorAll(".cleaner-chk").forEach((chk) => {
     chk.addEventListener("change", (e) => {
       const id = e.target.dataset.id;
+      const itemObj = visibleItems.find((x) => x.id === id);
       inspectedCleanerId = id;
-      if (e.target.checked) selectedCleanerIds.add(id);
-      else selectedCleanerIds.delete(id);
+      if (e.target.checked && itemObj) selectedCleanerMap.set(id, itemObj);
+      else selectedCleanerMap.delete(id);
       updateSelectionSummary();
       renderCleaner(state);
     });
   });
 
+  const totalPages = cleaner.total_pages || 1;
+  const totalMatching = cleaner.total_matching ?? visibleItems.length;
+  const startIdx = totalMatching === 0 ? 0 : (cleanerPage - 1) * (cleaner.page_size || CLEANER_PAGE_SIZE) + 1;
+  const endIdx = totalMatching === 0 ? 0 : startIdx + visibleItems.length - 1;
+  document.getElementById("cleaner-page-info").textContent = cleaner.scanned
+    ? `Page ${cleanerPage} of ${totalPages} · Showing ${startIdx.toLocaleString()}–${endIdx.toLocaleString()} of ${totalMatching.toLocaleString()}`
+    : "Page 1 of 1";
+  document.getElementById("btn-page-prev").disabled = !cleaner.scanned || cleanerPage <= 1;
+  document.getElementById("btn-page-next").disabled = !cleaner.scanned || cleanerPage >= totalPages;
+
+  const binItems = cleaner.recycle_bin_items || [];
   const binList = document.getElementById("bin-modal-list");
-  binList.innerHTML = cleaner.recycle_bin_items
-    .map(
-      (b) => `
-      <div class="bin-item">
-        <div>
-          <div>${b.name}</div>
-          <div class="muted small">${b.original_path}</div>
+  if (!binItems.length) {
+    binList.innerHTML = `<div class="muted small" style="padding: 12px 4px;">Recycle Bin is empty.</div>`;
+  } else {
+    binList.innerHTML = binItems
+      .map(
+        (b) => `
+        <div class="bin-item">
+          <div class="min-w-0">
+            <div>${escapeHtml(b.name)}</div>
+            <div class="muted small" style="word-break: break-all;">${escapeHtml(b.original_path)}</div>
+          </div>
+          <div style="text-align:right; flex-shrink:0;">
+            <div>${formatBytes(b.size_bytes)}</div>
+            <div class="muted small">${escapeHtml(b.deleted_at)}</div>
+          </div>
         </div>
-        <div style="text-align:right; flex-shrink:0;">
-          <div>${formatBytes(b.size_bytes)}</div>
-          <div class="muted small">${b.deleted_at}</div>
-        </div>
-      </div>
-    `
-    )
-    .join("");
+      `
+      )
+      .join("");
+  }
 
   renderCleanerDetails();
   updateSelectionSummary();
+}
+
+async function loadCleanerPage(page) {
+  if (!window.pywebview?.api || !state?.cleaner?.scanned) return;
+  const paged = await window.pywebview.api.get_cleaner_page(
+    page,
+    CLEANER_PAGE_SIZE,
+    cleanerCategory,
+    cleanerFilter24h
+  );
+  state.cleaner = paged;
+  renderCleaner(state);
 }
 
 function wireEvents() {
@@ -475,35 +610,86 @@ function wireEvents() {
     cleanerFilter24h = false;
     document.getElementById("btn-filter-all").classList.add("active");
     document.getElementById("btn-filter-24h").classList.remove("active");
-    if (state) renderCleaner(state);
+    loadCleanerPage(1);
   });
 
   document.getElementById("btn-filter-24h").addEventListener("click", () => {
     cleanerFilter24h = true;
     document.getElementById("btn-filter-24h").classList.add("active");
     document.getElementById("btn-filter-all").classList.remove("active");
-    if (state) renderCleaner(state);
+    loadCleanerPage(1);
   });
 
   document.getElementById("chk-select-all").addEventListener("change", (e) => {
     if (!state) return;
-    const visible = getVisibleCleanerItems();
-    visible.forEach((i) => {
-      if (e.target.checked) selectedCleanerIds.add(i.id);
-      else selectedCleanerIds.delete(i.id);
+    const pageItems = getVisibleCleanerItems();
+    pageItems.forEach((i) => {
+      if (e.target.checked) selectedCleanerMap.set(i.id, i);
+      else selectedCleanerMap.delete(i.id);
     });
     renderCleaner(state);
   });
 
-  document.getElementById("btn-scan-preview").addEventListener("click", () => {
-    showToast("Sample preview only — real scanning activates in Stage 4.");
+  document.getElementById("btn-page-prev").addEventListener("click", () => {
+    if (cleanerPage > 1) loadCleanerPage(cleanerPage - 1);
+  });
+
+  document.getElementById("btn-page-next").addEventListener("click", () => {
+    if (state?.cleaner && cleanerPage < state.cleaner.total_pages) {
+      loadCleanerPage(cleanerPage + 1);
+    }
+  });
+
+  document.getElementById("btn-view-folders").addEventListener("click", () => {
+    document.getElementById("folders-modal").classList.remove("hidden");
+  });
+
+  document.getElementById("btn-close-folders").addEventListener("click", () => {
+    document.getElementById("folders-modal").classList.add("hidden");
+  });
+
+  document.getElementById("btn-ok-folders").addEventListener("click", () => {
+    document.getElementById("folders-modal").classList.add("hidden");
+  });
+
+  document.getElementById("btn-scan-cleaner").addEventListener("click", async () => {
+    if (!window.pywebview?.api) return;
+    const btn = document.getElementById("btn-scan-cleaner");
+    btn.disabled = true;
+    btn.textContent = "Scanning...";
+    try {
+      const cleanerResult = await window.pywebview.api.scan_cleaner(CLEANER_PAGE_SIZE);
+      selectedCleanerMap.clear();
+      inspectedCleanerId = null;
+      cleanerCategory = "All";
+      cleanerFilter24h = false;
+      cleanerPage = 1;
+      document.getElementById("btn-filter-all").classList.add("active");
+      document.getElementById("btn-filter-24h").classList.remove("active");
+      const chkAll = document.getElementById("chk-select-all");
+      chkAll.checked = false;
+      chkAll.indeterminate = false;
+      if (state) {
+        state.cleaner = cleanerResult;
+        renderCleaner(state);
+      }
+      showToast(`Scan complete: ${cleanerResult.total_files.toLocaleString()} files found (none pre-selected).`);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "Scan";
+    }
   });
 
   document.getElementById("btn-delete-selected").addEventListener("click", () => {
-    showToast("Sample preview only — no files deleted. Deletion activates in Stage 5.");
+    showToast("Scan-only in Stage 4 — safe deletion activates in Stage 5.");
   });
 
-  document.getElementById("btn-empty-bin").addEventListener("click", () => {
+  document.getElementById("btn-empty-bin").addEventListener("click", async () => {
+    if (window.pywebview?.api && state) {
+      const binInfo = await window.pywebview.api.get_recycle_bin();
+      state.cleaner = { ...state.cleaner, ...binInfo };
+      renderCleaner(state);
+    }
     document.getElementById("bin-modal").classList.remove("hidden");
   });
 
@@ -522,7 +708,15 @@ async function refreshLiveSections() {
   try {
     const fresh = await window.pywebview.api.get_dashboard_state();
     if (!fresh) return;
+    const prevCleaner = state?.cleaner;
     state = fresh;
+    if (prevCleaner && prevCleaner.scanned) {
+      state.cleaner = {
+        ...prevCleaner,
+        running_browsers: fresh.cleaner?.running_browsers || prevCleaner.running_browsers,
+      };
+      renderBrowserWarning(state.cleaner);
+    }
     renderOverview(state);
     renderPerformance(state);
     renderUsage(state);

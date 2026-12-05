@@ -17,7 +17,7 @@
           </svg>
         </div>
         <span class="app-title">TUF Laptop Manager</span>
-        <span class="stage-pill" id="stage-badge">Stage 3 · Live Usage</span>
+        <span class="stage-pill" id="stage-badge">Stage 4 · Cleaner Scan</span>
       </div>
       <div class="window-controls">
         <button id="btn-minimize" class="win-btn" type="button" title="Minimise">
@@ -293,18 +293,21 @@
         <div class="glass-card cleaner-toolbar">
           <div class="cleaner-meta">
             <div class="cleaner-title-row">
-              <span class="card-label" id="cleaner-mode-label">Sample Preview (Scan activates in Stage 4)</span>
+              <span class="card-label" id="cleaner-mode-label">Stage 4 · Scan Only (Deletion disabled)</span>
               <span class="selected-summary" id="cleaner-selected-summary">Selected: 0 files (0 B)</span>
             </div>
-            <span class="muted small">Scope: User Temp, Browser Caches &amp; Recycle Bin only · Never Passwords, Cookies, History, Documents, or Downloads</span>
+            <span class="muted small">Scope: User Temp, Browser Caches &amp; Recycle Bin only · Never Passwords, Cookies, History, Site Storage, Documents, or Downloads</span>
           </div>
           <div class="cleaner-actions">
-            <button class="btn-ghost active" id="btn-filter-all" type="button">All</button>
+            <button class="btn-ghost active" id="btn-filter-all" type="button">All ages</button>
             <button class="btn-ghost" id="btn-filter-24h" type="button">Older than 24h</button>
-            <button class="btn-secondary" id="btn-scan-preview" type="button" title="Real filesystem scan activates in Stage 4">Scan (Stage 4)</button>
-            <button class="btn-accent" id="btn-delete-selected" type="button" disabled>Move to Bin (0)</button>
-            <button class="btn-danger-outline" id="btn-empty-bin" type="button">View Recycle Bin (3)</button>
+            <button class="btn-secondary" id="btn-scan-cleaner" type="button">Scan</button>
+            <button class="btn-ghost" id="btn-view-folders" type="button" disabled>Scanned Folders (0)</button>
+            <button class="btn-accent" id="btn-delete-selected" type="button" disabled title="Disabled in Stage 4 (scan-only)">Move to Bin (0)</button>
+            <button class="btn-danger-outline" id="btn-empty-bin" type="button">View Recycle Bin (0)</button>
           </div>
+          <div id="cleaner-category-pills" class="category-pills hidden"></div>
+          <div id="cleaner-browser-warn" class="browser-warn hidden"></div>
         </div>
 
         <div class="glass-card table-card">
@@ -312,7 +315,7 @@
             <table class="cleaner-table">
               <thead>
                 <tr>
-                  <th style="width: 34px;"><input type="checkbox" id="chk-select-all" title="Select all visible rows" /></th>
+                  <th style="width: 34px;"><input type="checkbox" id="chk-select-all" title="Select all rows on current page" /></th>
                   <th style="width: 102px;">Category</th>
                   <th>Path</th>
                   <th style="width: 78px; text-align: right;">Size</th>
@@ -321,6 +324,13 @@
               </thead>
               <tbody id="cleaner-tbody"></tbody>
             </table>
+          </div>
+          <div class="pagination-bar">
+            <span class="muted small" id="cleaner-page-info">Page 1 of 1</span>
+            <div class="pagination-btns">
+              <button class="btn-ghost btn-xs" id="btn-page-prev" type="button" disabled>Previous</button>
+              <button class="btn-ghost btn-xs" id="btn-page-next" type="button" disabled>Next</button>
+            </div>
           </div>
         </div>
 
@@ -341,6 +351,23 @@
 
     <!-- Status Toast -->
     <div id="toast" class="toast hidden" role="status"></div>
+
+    <!-- Scanned Folders Modal -->
+    <div id="folders-modal" class="modal-backdrop hidden">
+      <div class="glass-card modal-box">
+        <div class="modal-head">
+          <div>
+            <div class="card-label">Exact Folders Scanned</div>
+            <div class="muted small">Only User Temp and allowlisted Browser Cache subdirectories are scanned.</div>
+          </div>
+          <button class="win-btn" id="btn-close-folders" type="button">✕</button>
+        </div>
+        <div id="folders-modal-list" class="bin-list"></div>
+        <div class="modal-foot">
+          <button class="btn-ghost" id="btn-ok-folders" type="button">Close</button>
+        </div>
+      </div>
+    </div>
 
     <!-- Recycle Bin Preview Modal -->
     <div id="bin-modal" class="modal-backdrop hidden">
