@@ -14,11 +14,28 @@ function formatBytes(bytes) {
   return `${(mb / 1024).toFixed(2)} GB`;
 }
 
+function formatBarValue(seconds) {
+  const s = Math.max(0, Math.round(seconds || 0));
+  if (s === 0) return "0m";
+  if (s < 60) return `${s}s`;
+  if (s < 3600) return `${Math.round(s / 60)}m`;
+  return `${(s / 3600).toFixed(1)}h`;
+}
+
 function formatMinutes(totalMin) {
   const rounded = Math.round(totalMin);
   const h = Math.floor(rounded / 60);
   const m = rounded % 60;
   return h > 0 ? `${h}h ${m}m` : `${m}m`;
+}
+
+function formatDuration(seconds, fallbackMinutes = 0) {
+  if (seconds !== undefined && seconds !== null) {
+    const s = Math.max(0, Math.round(seconds));
+    if (s > 0 && s < 60) return `${s}s`;
+    return formatMinutes(s / 60);
+  }
+  return formatMinutes(fallbackMinutes);
 }
 
 function showToast(message) {
@@ -140,8 +157,9 @@ function renderOverview(data) {
   document.getElementById("ov-battery-state").textContent = ov.battery_state;
   document.getElementById("ov-battery-health").textContent = `Health: ${ov.battery_health}`;
 
-  document.getElementById("ov-screen-time").textContent = formatMinutes(ov.screen_time_today_min);
-  document.getElementById("ov-uptime").textContent = `Session uptime: ${formatMinutes(ov.uptime_today_min)}`;
+  document.getElementById("ov-screen-time").textContent =
+    formatDuration(ov.screen_time_today_sec, ov.screen_time_today_min);
+  document.getElementById("ov-uptime").textContent = `Windows uptime: ${formatMinutes(ov.uptime_today_min)}`;
 
   const drv = ov.primary_drive;
   document.getElementById("ov-drive-label").textContent = `Primary Drive (${drv.letter})`;
@@ -195,10 +213,11 @@ function renderPerformance(data) {
 function renderUsage(data) {
   const usg = data.usage;
   const history = usg.weekly_history || [];
-  const todayRow = history[history.length - 1] || { active_minutes: 0, uptime_minutes: 0 };
-  const avgActiveMin =
-    history.length > 0
-      ? history.reduce((sum, d) => sum + (d.active_minutes || 0), 0) / history.length
+  const todayRow = history[history.length - 1] || { active_seconds: 0, active_minutes: 0, uptime_minutes: 0 };
+  const trackedDays = history.filter((d) => d.tracked);
+  const avgActiveSec =
+    trackedDays.length > 0
+      ? trackedDays.reduce((sum, d) => sum + (d.active_seconds || 0), 0) / trackedDays.length
       : 0;
 
   const liveUptimeMin =
@@ -206,23 +225,43 @@ function renderUsage(data) {
       ? usg.live_uptime_min
       : data.overview.uptime_today_min;
 
-  document.getElementById("usg-today").textContent = formatMinutes(todayRow.active_minutes);
+  document.getElementById("usg-today").textContent =
+    formatDuration(todayRow.active_seconds, todayRow.active_minutes);
   document.getElementById("usg-uptime").textContent = formatMinutes(liveUptimeMin);
-  document.getElementById("usg-avg").textContent = formatMinutes(avgActiveMin);
+  document.getElementById("usg-avg").textContent = formatDuration(avgActiveSec, 0);
+  document.getElementById("usg-avg-days").textContent =
+    trackedDays.length === 1
+      ? "From 1 tracked day"
+      : `From ${trackedDays.length} tracked days`;
 
-  const maxH = Math.max(1, ...history.map((d) => Math.max(d.uptime_hours, d.active_hours)));
+  const maxSec = Math.max(
+    60,
+    ...history.map((d) => Math.max(d.uptime_seconds || 0, d.active_seconds || 0))
+  );
   const barsEl = document.getElementById("weekly-bars");
   barsEl.innerHTML = history
     .map((d) => {
-      const upPct = Math.round((d.uptime_hours / maxH) * 100);
-      const actPct = Math.round((d.active_hours / maxH) * 100);
-      const activeText = formatMinutes(d.active_minutes);
-      const uptimeText = formatMinutes(d.uptime_minutes);
-      const tip = `${d.full_label}: Active ${activeText} · Uptime ${uptimeText}`;
+      if (!d.tracked) {
+        return `
+          <div class="day-col">
+            <div class="day-tooltip">${d.full_label}<br/>No data</div>
+            <div class="day-val-nodata">No data</div>
+            <div class="day-bar-wrap nodata"></div>
+            <div class="day-label">${d.day}</div>
+          </div>
+        `;
+      }
+
+      const upSec = d.uptime_seconds || 0;
+      const actSec = d.active_seconds || 0;
+      const upPct = upSec > 0 ? Math.max(4, Math.round((upSec / maxSec) * 100)) : 0;
+      const actPct = actSec > 0 ? Math.max(4, Math.round((actSec / maxSec) * 100)) : 0;
+      const activeText = formatDuration(actSec, d.active_minutes);
+      const uptimeText = formatDuration(d.uptime_seconds, d.uptime_minutes);
       return `
-        <div class="day-col" title="${tip}">
+        <div class="day-col">
           <div class="day-tooltip">${d.full_label}<br/>Active: ${activeText} · Uptime: ${uptimeText}</div>
-          <div class="day-val">${d.active_hours}h</div>
+          <div class="day-val">${formatBarValue(actSec)}</div>
           <div class="day-bar-wrap">
             <div class="day-bar-uptime" style="height:${upPct}%"></div>
             <div class="day-bar-active" style="height:${actPct}%"></div>
@@ -233,16 +272,22 @@ function renderUsage(data) {
     })
     .join("");
 
-  const maxApp = Math.max(1, ...usg.top_apps.map((a) => a.minutes));
+  const apps = usg.top_apps || [];
   const appsEl = document.getElementById("top-apps-list");
-  appsEl.innerHTML = usg.top_apps
+  if (!apps.length) {
+    appsEl.innerHTML = `<div class="muted small">Tracking active foreground apps... Use apps for a few seconds to populate.</div>`;
+    return;
+  }
+  const maxAppSec = Math.max(1, ...apps.map((a) => a.seconds ?? a.minutes * 60));
+  appsEl.innerHTML = apps
     .map((a) => {
-      const pct = Math.round((a.minutes / maxApp) * 100);
+      const secs = a.seconds ?? a.minutes * 60;
+      const pct = Math.round((secs / maxAppSec) * 100);
       return `
         <div class="app-row">
           <div class="app-row-top">
             <span>${a.name}<span class="app-exe">(${a.exe})</span></span>
-            <span>${formatMinutes(a.minutes)}</span>
+            <span>${formatDuration(a.seconds, a.minutes)}</span>
           </div>
           <div class="progress-bar"><div class="progress-fill" style="width:${pct}%"></div></div>
         </div>
@@ -422,6 +467,7 @@ function wireEvents() {
   document.getElementById("toggle-startup").addEventListener("change", async (e) => {
     if (!window.pywebview?.api) return;
     const res = await window.pywebview.api.set_start_with_windows(e.target.checked);
+    e.target.checked = Boolean(res.start_with_windows);
     showToast(res.note);
   });
 
@@ -479,11 +525,8 @@ async function refreshLiveSections() {
     state = fresh;
     renderOverview(state);
     renderPerformance(state);
+    renderUsage(state);
     renderStorage(state);
-    const usgUptimeEl = document.getElementById("usg-uptime");
-    if (usgUptimeEl && state.usage?.live_uptime_min !== undefined) {
-      usgUptimeEl.textContent = formatMinutes(state.usage.live_uptime_min);
-    }
   } finally {
     pollInFlight = false;
   }

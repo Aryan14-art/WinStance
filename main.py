@@ -22,6 +22,7 @@ from backend.config import (
     save_settings,
 )
 from backend.telemetry import TelemetrySampler
+from backend.usage_tracker import UsageTracker
 from backend.win32_helpers import (
     SingleInstanceGuard,
     apply_windows11_style,
@@ -39,10 +40,12 @@ class AppRuntime:
         start_minimized: bool,
         guard: SingleInstanceGuard,
         telemetry: TelemetrySampler,
+        usage_tracker: UsageTracker,
     ) -> None:
         self.start_minimized = start_minimized
         self.guard = guard
         self.telemetry = telemetry
+        self.usage_tracker = usage_tracker
         self.window: Optional[webview.Window] = None
         self.hwnd: Optional[int] = None
         self.tray: Optional[pystray.Icon] = None
@@ -115,6 +118,7 @@ class AppRuntime:
         self.quitting = True
         self._stop_event.set()
         self.telemetry.stop()
+        self.usage_tracker.stop()
         if self.tray:
             try:
                 self.tray.stop()
@@ -198,10 +202,18 @@ def main() -> None:
 
     telemetry = TelemetrySampler(history_seconds=60)
     telemetry.start()
+    usage_tracker = UsageTracker()
+    usage_tracker.start()
 
-    runtime = AppRuntime(start_minimized=args.minimized, guard=guard, telemetry=telemetry)
+    runtime = AppRuntime(
+        start_minimized=args.minimized,
+        guard=guard,
+        telemetry=telemetry,
+        usage_tracker=usage_tracker,
+    )
     api = LaptopManagerAPI(
         telemetry=telemetry,
+        usage_tracker=usage_tracker,
         on_minimize=runtime.minimize_window,
         on_hide_to_tray=runtime.hide_to_tray,
     )
@@ -239,6 +251,7 @@ def main() -> None:
         runtime.quitting = True
         runtime._stop_event.set()
         telemetry.stop()
+        usage_tracker.stop()
         guard.release()
 
 

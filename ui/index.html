@@ -17,7 +17,7 @@
           </svg>
         </div>
         <span class="app-title">TUF Laptop Manager</span>
-        <span class="stage-pill" id="stage-badge">Stage 2 · Live Telemetry</span>
+        <span class="stage-pill" id="stage-badge">Stage 3 · Live Usage</span>
       </div>
       <div class="window-controls">
         <button id="btn-minimize" class="win-btn" type="button" title="Minimise">
@@ -101,12 +101,9 @@
           </div>
 
           <div class="glass-card info-card">
-            <div class="card-label-row">
-              <span class="card-label">Active Screen Time</span>
-              <span class="badge-sample">Sample data</span>
-            </div>
+            <div class="card-label">Active Screen Time</div>
             <div class="info-primary" id="ov-screen-time">--</div>
-            <div class="info-secondary" id="ov-uptime">Session uptime: --</div>
+            <div class="info-secondary" id="ov-uptime">Windows uptime: --</div>
             <div class="info-meta">Excludes idle (&ge;5m), locked &amp; sleep</div>
           </div>
         </div>
@@ -231,22 +228,17 @@
       <section id="tab-usage" class="tab-panel">
         <div class="grid-3">
           <div class="glass-card mini-stat">
-            <div class="card-label-row">
-              <span class="card-label">Today's Screen Time</span>
-              <span class="badge-sample">Sample data</span>
-            </div>
+            <span class="card-label">Today's Screen Time</span>
             <strong id="usg-today">--</strong>
           </div>
           <div class="glass-card mini-stat">
-            <span class="card-label">Current Uptime</span>
+            <span class="card-label">Windows Uptime</span>
             <strong id="usg-uptime">--</strong>
           </div>
           <div class="glass-card mini-stat">
-            <div class="card-label-row">
-              <span class="card-label">7-Day Daily Avg</span>
-              <span class="badge-sample">Sample data</span>
-            </div>
+            <span class="card-label">7-Day Daily Avg</span>
             <strong id="usg-avg">--</strong>
+            <span class="muted small" id="usg-avg-days">--</span>
           </div>
         </div>
 
@@ -254,10 +246,7 @@
           <div class="glass-card">
             <div class="section-head">
               <div>
-                <div class="card-label-row">
-                  <span class="card-label">Last 7 Days (Ending Today)</span>
-                  <span class="badge-sample">Sample data</span>
-                </div>
+                <span class="card-label">Last 7 Days (Ending Today)</span>
                 <div class="legend-row legend-mt">
                   <span class="legend-item"><span class="legend-swatch legend-active"></span>Active</span>
                   <span class="legend-item"><span class="legend-swatch legend-uptime"></span>Uptime</span>
@@ -270,10 +259,7 @@
 
           <div class="glass-card">
             <div class="section-head">
-              <div class="card-label-row">
-                <span class="card-label">Foreground Apps Today</span>
-                <span class="badge-sample">Sample data</span>
-              </div>
+              <span class="card-label">Foreground Apps Today</span>
               <span class="muted small">Process only</span>
             </div>
             <div id="top-apps-list" class="apps-list"></div>

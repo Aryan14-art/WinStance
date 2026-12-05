@@ -659,6 +659,19 @@ body {
 .day-val {
   font-size: 10.5px;
   color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.day-val-nodata {
+  font-size: 9.5px;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.day-bar-wrap.nodata {
+  background: rgba(255, 255, 255, 0.025);
+  border-style: dashed;
+  border-color: rgba(255, 255, 255, 0.10);
 }
 
 .day-label {
