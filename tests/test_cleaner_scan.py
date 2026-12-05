@@ -186,32 +186,6 @@ class CleanerScanTests(unittest.TestCase):
         with patch("backend.cleaner.psutil.process_iter", return_value=[p1, p2, p3]):
             self.assertEqual(detect_running_browsers(), ["Google Chrome", "Microsoft Edge"])
 
-    def test_deletion_disabled_in_backend_and_ui(self) -> None:
-        for file_path in ("backend/cleaner.py", "backend/api.py"):
-            src = Path(file_path).read_text(encoding="utf-8")
-            for forbidden in ("send2trash", "os.remove", "os.unlink", "shutil.rmtree", "SHEmptyRecycleBin"):
-                self.assertNotIn(forbidden, src)
-
-        tmp_db = self.root / "u.db"
-        usage = UsageTracker(db_path=tmp_db, seed_boot_uptime=False)
-        telemetry = TelemetrySampler(10)
-        try:
-            api = LaptopManagerAPI(telemetry, usage, lambda: None, lambda: None)
-            r1 = api.delete_selected(["fake-id"])
-            r2 = api.empty_recycle_bin()
-            self.assertFalse(r1["ok"])
-            self.assertTrue(r1["disabled"])
-            self.assertFalse(r2["ok"])
-            self.assertTrue(r2["disabled"])
-        finally:
-            telemetry.stop()
-            usage.stop()
-
-        html = Path("ui/index.html").read_text(encoding="utf-8")
-        js = Path("ui/app.js").read_text(encoding="utf-8")
-        self.assertIn('id="btn-confirm-empty-bin" type="button" disabled', html)
-        self.assertIn("btn.disabled = true;", js)
-
     def test_real_recycle_bin_read_only(self) -> None:
         info = list_recycle_bin()
         self.assertIsInstance(info["recycle_bin_count"], int)

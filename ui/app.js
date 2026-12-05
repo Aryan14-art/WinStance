@@ -385,8 +385,7 @@ function updateSelectionSummary() {
 
   const btn = document.getElementById("btn-delete-selected");
   btn.textContent = `Move to Bin (${count})`;
-  // Stage 4 is strictly scan-only: Move to Bin remains disabled in UI and backend
-  btn.disabled = true;
+  btn.disabled = count === 0 || !state?.cleaner?.deletion_enabled;
 
   syncSelectAllCheckbox(getVisibleCleanerItems());
 }
@@ -414,6 +413,30 @@ function renderCategoryPills(cleaner) {
       loadCleanerPage(1);
     });
   });
+}
+
+function formatReasonSummary(reasonsObj) {
+  const entries = Object.entries(reasonsObj || {});
+  if (!entries.length) return "";
+  return " (" + entries.map(([reason, count]) => `${reason}: ${count}`).join(", ") + ")";
+}
+
+function renderCleanerResultBanner(res) {
+  const el = document.getElementById("cleaner-result-banner");
+  if (!el) return;
+  if (!res) {
+    el.classList.add("hidden");
+    el.textContent = "";
+    return;
+  }
+  const moved = res.moved_count ?? res.deleted_count ?? 0;
+  const movedBytes = res.moved_bytes ?? res.deleted_bytes ?? 0;
+  const skipped = res.skipped_count ?? res.skipped_in_use ?? 0;
+  const failed = res.failed_count ?? res.errors ?? 0;
+  const skipText = `${skipped}${formatReasonSummary(res.skipped_reasons)}`;
+  const failText = `${failed}${formatReasonSummary(res.failed_reasons)}`;
+  el.textContent = `Moved: ${moved} (${formatBytes(movedBytes)}) · Skipped: ${skipText} · Failed: ${failText}`;
+  el.classList.remove("hidden");
 }
 
 function renderBrowserWarning(cleaner) {
@@ -465,13 +488,15 @@ function renderCleaner(data) {
     const skipNote = cleaner.skipped_reparse
       ? ` · Skipped ${cleaner.skipped_reparse} links/junctions`
       : "";
-    labelEl.textContent = `Scanned ${total.toLocaleString()} files (${sizeText})${skipNote} · Deletion disabled`;
+    const sandboxPrefix = cleaner.sandbox_mode ? "Sandbox Mode · " : "";
+    labelEl.textContent = `${sandboxPrefix}Found ${total.toLocaleString()} files (${sizeText})${skipNote}`;
   } else {
     labelEl.textContent = cleaner.mode;
   }
 
-  document.getElementById("btn-empty-bin").textContent =
-    `View Recycle Bin (${cleaner.recycle_bin_count || 0})`;
+  const binCount = cleaner.recycle_bin_count || 0;
+  document.getElementById("btn-empty-bin").textContent = `View Recycle Bin (${binCount})`;
+  document.getElementById("btn-confirm-empty-bin").disabled = binCount === 0 || !cleaner.deletion_enabled;
 
   renderBrowserWarning(cleaner);
   renderCategoryPills(cleaner);
@@ -669,6 +694,7 @@ function wireEvents() {
       const chkAll = document.getElementById("chk-select-all");
       chkAll.checked = false;
       chkAll.indeterminate = false;
+      renderCleanerResultBanner(null);
       if (state) {
         state.cleaner = cleanerResult;
         renderCleaner(state);
@@ -681,7 +707,59 @@ function wireEvents() {
   });
 
   document.getElementById("btn-delete-selected").addEventListener("click", () => {
-    showToast("Scan-only in Stage 4 — safe deletion activates in Stage 5.");
+    if (!selectedCleanerMap.size) return;
+    let totalBytes = 0;
+    for (const it of selectedCleanerMap.values()) {
+      totalBytes += it.size_bytes || 0;
+    }
+    const count = selectedCleanerMap.size;
+    document.getElementById("confirm-delete-summary").textContent =
+      `Move ${count} ${count === 1 ? "file" : "files"} (${formatBytes(totalBytes)}) to the ${state?.cleaner?.sandbox_mode ? "Mocked Recycle Bin" : "Recycle Bin"}?`;
+    document.getElementById("confirm-delete-modal").classList.remove("hidden");
+  });
+
+  document.getElementById("btn-close-delete-modal").addEventListener("click", () => {
+    document.getElementById("confirm-delete-modal").classList.add("hidden");
+  });
+
+  document.getElementById("btn-cancel-delete").addEventListener("click", () => {
+    document.getElementById("confirm-delete-modal").classList.add("hidden");
+  });
+
+  document.getElementById("btn-confirm-delete").addEventListener("click", async () => {
+    if (!window.pywebview?.api || !selectedCleanerMap.size) return;
+    const btn = document.getElementById("btn-confirm-delete");
+    btn.disabled = true;
+    btn.textContent = "Moving...";
+    try {
+      const ids = Array.from(selectedCleanerMap.keys());
+      const res = await window.pywebview.api.delete_selected(
+        ids,
+        cleanerPage,
+        CLEANER_PAGE_SIZE,
+        cleanerCategory,
+        cleanerFilter24h
+      );
+      document.getElementById("confirm-delete-modal").classList.add("hidden");
+      (res.deleted_ids || []).forEach((id) => selectedCleanerMap.delete(id));
+      // Also clear skipped/errored items from active selection
+      selectedCleanerMap.clear();
+      inspectedCleanerId = null;
+      if (state && res.cleaner) {
+        state.cleaner = res.cleaner;
+        renderCleaner(state);
+      }
+      renderCleanerResultBanner(res);
+      const moved = res.moved_count ?? res.deleted_count ?? 0;
+      const skipped = res.skipped_count ?? res.skipped_in_use ?? 0;
+      const failed = res.failed_count ?? res.errors ?? 0;
+      showToast(
+        `Moved ${moved} (${formatBytes(res.moved_bytes ?? res.deleted_bytes ?? 0)}) · Skipped ${skipped} · Failed ${failed}`
+      );
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "Move to Recycle Bin";
+    }
   });
 
   document.getElementById("btn-empty-bin").addEventListener("click", async () => {
@@ -691,6 +769,51 @@ function wireEvents() {
       renderCleaner(state);
     }
     document.getElementById("bin-modal").classList.remove("hidden");
+  });
+
+  document.getElementById("btn-confirm-empty-bin").addEventListener("click", async () => {
+    if (!window.pywebview?.api) return;
+    const btn = document.getElementById("btn-confirm-empty-bin");
+    btn.disabled = true;
+    btn.textContent = "Emptying...";
+    try {
+      const res = await window.pywebview.api.empty_recycle_bin(
+        cleanerPage,
+        CLEANER_PAGE_SIZE,
+        cleanerCategory,
+        cleanerFilter24h
+      );
+      document.getElementById("bin-modal").classList.add("hidden");
+      if (state && res.cleaner) {
+        state.cleaner = res.cleaner;
+        renderCleaner(state);
+      }
+      if (res.ok) {
+        showToast(`Permanently emptied ${res.emptied_count} items (${formatBytes(res.emptied_bytes || 0)}).`);
+      } else {
+        showToast(`Could not empty Recycle Bin: ${res.error || "Unknown error"}`);
+      }
+    } finally {
+      btn.textContent = "Empty Permanently";
+    }
+  });
+
+  document.getElementById("btn-view-log").addEventListener("click", async () => {
+    if (window.pywebview?.api) {
+      const logData = await window.pywebview.api.get_cleaner_log();
+      document.getElementById("log-modal-path").textContent = logData.path || "";
+      document.getElementById("log-modal-lines").textContent =
+        logData.lines && logData.lines.length ? logData.lines.join("\n") : "No cleaner actions logged yet.";
+    }
+    document.getElementById("log-modal").classList.remove("hidden");
+  });
+
+  document.getElementById("btn-close-log").addEventListener("click", () => {
+    document.getElementById("log-modal").classList.add("hidden");
+  });
+
+  document.getElementById("btn-ok-log").addEventListener("click", () => {
+    document.getElementById("log-modal").classList.add("hidden");
   });
 
   document.getElementById("btn-close-modal").addEventListener("click", () => {

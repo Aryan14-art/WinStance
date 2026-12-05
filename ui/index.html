@@ -17,7 +17,7 @@
           </svg>
         </div>
         <span class="app-title">TUF Laptop Manager</span>
-        <span class="stage-pill" id="stage-badge">Stage 4 · Cleaner Scan</span>
+        <span class="stage-pill" id="stage-badge">Stage 5 · Cleaner</span>
       </div>
       <div class="window-controls">
         <button id="btn-minimize" class="win-btn" type="button" title="Minimise">
@@ -303,11 +303,13 @@
             <button class="btn-ghost" id="btn-filter-24h" type="button">Older than 24h</button>
             <button class="btn-secondary" id="btn-scan-cleaner" type="button">Scan</button>
             <button class="btn-ghost" id="btn-view-folders" type="button" disabled>Scanned Folders (0)</button>
-            <button class="btn-accent" id="btn-delete-selected" type="button" disabled title="Disabled in Stage 4 (scan-only)">Move to Bin (0)</button>
+            <button class="btn-ghost" id="btn-view-log" type="button">View Log</button>
+            <button class="btn-accent" id="btn-delete-selected" type="button" disabled title="Move ticked files to Recycle Bin">Move to Bin (0)</button>
             <button class="btn-danger-outline" id="btn-empty-bin" type="button">View Recycle Bin (0)</button>
           </div>
           <div id="cleaner-category-pills" class="category-pills hidden"></div>
           <div id="cleaner-browser-warn" class="browser-warn hidden"></div>
+          <div id="cleaner-result-banner" class="result-banner hidden"></div>
         </div>
 
         <div class="glass-card table-card">
@@ -382,7 +384,44 @@
         <div id="bin-modal-list" class="bin-list"></div>
         <div class="modal-foot">
           <button class="btn-ghost" id="btn-cancel-bin" type="button">Close</button>
-          <button class="btn-danger-outline" id="btn-confirm-empty-bin" type="button" disabled title="Activates in Stage 5 with mocked test bin">Empty Permanently (Stage 5)</button>
+          <button class="btn-danger-outline" id="btn-confirm-empty-bin" type="button" disabled>Empty Permanently</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Confirm Move to Bin Modal -->
+    <div id="confirm-delete-modal" class="modal-backdrop hidden">
+      <div class="glass-card modal-box">
+        <div class="modal-head">
+          <div>
+            <div class="card-label">Confirm Move to Recycle Bin</div>
+            <div class="muted small" id="confirm-delete-summary" style="margin-top:4px; color: var(--text-primary);"></div>
+          </div>
+          <button class="win-btn" id="btn-close-delete-modal" type="button">✕</button>
+        </div>
+        <div class="muted small">
+          Only ticked files will be moved to the Recycle Bin. Files currently in use will be skipped and logged.
+        </div>
+        <div class="modal-foot">
+          <button class="btn-ghost" id="btn-cancel-delete" type="button">Cancel</button>
+          <button class="btn-accent" id="btn-confirm-delete" type="button">Move to Recycle Bin</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Cleaner Log Modal -->
+    <div id="log-modal" class="modal-backdrop hidden">
+      <div class="glass-card modal-box">
+        <div class="modal-head">
+          <div>
+            <div class="card-label">Cleaner Activity Log</div>
+            <div class="muted small" id="log-modal-path" style="word-break: break-all;"></div>
+          </div>
+          <button class="win-btn" id="btn-close-log" type="button">✕</button>
+        </div>
+        <pre id="log-modal-lines" class="log-pre"></pre>
+        <div class="modal-foot">
+          <button class="btn-ghost" id="btn-ok-log" type="button">Close</button>
         </div>
       </div>
     </div>

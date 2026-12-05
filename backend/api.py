@@ -2,13 +2,19 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any, Callable, Optional
 
 from backend.cleaner import (
     DEFAULT_PAGE_SIZE,
+    SandboxCleanerBackend,
+    delete_cleaner_items,
     detect_running_browsers,
+    empty_recycle_bin as run_empty_recycle_bin,
+    get_cleaner_log_path,
     list_recycle_bin,
     paginate_items,
+    read_cleaner_log,
     scan_cleaner as run_cleaner_scan,
 )
 from backend.config import save_settings
@@ -27,12 +33,19 @@ class LaptopManagerAPI:
         usage_tracker: UsageTracker,
         on_minimize: Callable[[], None],
         on_hide_to_tray: Callable[[], None],
+        sandbox_cleaner: Optional[SandboxCleanerBackend] = None,
     ) -> None:
         self._telemetry = telemetry
         self._usage = usage_tracker
         self._on_minimize = on_minimize
         self._on_hide_to_tray = on_hide_to_tray
+        self._sandbox_cleaner = sandbox_cleaner
         self._last_cleaner_full: Optional[dict[str, Any]] = None
+
+    def _current_bin_info(self) -> dict[str, Any]:
+        if self._sandbox_cleaner is not None:
+            return self._sandbox_cleaner.list_bin()
+        return list_recycle_bin()
 
     def _build_cleaner_view(
         self,
@@ -42,12 +55,18 @@ class LaptopManagerAPI:
         older_than_24h: bool = False,
     ) -> dict[str, Any]:
         if self._last_cleaner_full is None:
-            bin_info = list_recycle_bin()
+            bin_info = self._current_bin_info()
+            mode = (
+                "Sandbox Test Mode (Dummy folders & mocked bin only)"
+                if self._sandbox_cleaner is not None
+                else "Stage 5 · Safe Cleaner Ready"
+            )
             return {
-                "mode": "Stage 4 · Scan Only (Deletion disabled)",
-                "deletion_enabled": False,
+                "mode": mode,
+                "deletion_enabled": True,
+                "sandbox_mode": self._sandbox_cleaner is not None,
                 "scanned": False,
-                "running_browsers": detect_running_browsers(),
+                "running_browsers": [] if self._sandbox_cleaner else detect_running_browsers(),
                 "items": [],
                 "page": 1,
                 "page_size": page_size,
@@ -73,7 +92,8 @@ class LaptopManagerAPI:
         )
         return {
             "mode": full["mode"],
-            "deletion_enabled": False,
+            "deletion_enabled": True,
+            "sandbox_mode": self._sandbox_cleaner is not None,
             "scanned": True,
             "running_browsers": full["running_browsers"],
             "category_totals": full["category_totals"],
@@ -92,12 +112,14 @@ class LaptopManagerAPI:
         }
 
     def get_dashboard_state(self) -> dict[str, Any]:
-        """Return live telemetry, live usage/screen time, and current Stage 4 cleaner state."""
+        """Return live telemetry, live usage/screen time, and current Stage 5 cleaner state."""
         data = get_stage1_dashboard()
         live = self._telemetry.get_snapshot()
         usage = self._usage.get_usage_snapshot()
 
-        data["stage"] = "Stage 4 · Cleaner Scan"
+        data["stage"] = (
+            "Stage 5 · Sandbox Test" if self._sandbox_cleaner is not None else "Stage 5 · Cleaner"
+        )
         if live:
             data["device"] = live["device"]
             data["overview"] = {
@@ -117,8 +139,11 @@ class LaptopManagerAPI:
         return data
 
     def scan_cleaner(self, page_size: int = DEFAULT_PAGE_SIZE) -> dict[str, Any]:
-        """Run a read-only Stage 4 scan and return page 1 (deletion remains disabled)."""
-        self._last_cleaner_full = run_cleaner_scan()
+        """Run a scan across User Temp, Browser Caches (or Sandbox) and Recycle Bin."""
+        if self._sandbox_cleaner is not None:
+            self._last_cleaner_full = self._sandbox_cleaner.scan()
+        else:
+            self._last_cleaner_full = run_cleaner_scan()
         return self._build_cleaner_view(page=1, page_size=page_size, category="All", older_than_24h=False)
 
     def get_cleaner_page(
@@ -128,7 +153,7 @@ class LaptopManagerAPI:
         category: str = "All",
         older_than_24h: bool = False,
     ) -> dict[str, Any]:
-        """Return a specific filtered page of the latest Stage 4 scan."""
+        """Return a specific filtered page of the latest scan."""
         return self._build_cleaner_view(
             page=page,
             page_size=page_size,
@@ -138,25 +163,114 @@ class LaptopManagerAPI:
 
     def get_recycle_bin(self) -> dict[str, Any]:
         """Return current Recycle Bin items read-only."""
-        bin_info = list_recycle_bin()
+        bin_info = self._current_bin_info()
         if self._last_cleaner_full is not None:
             self._last_cleaner_full.update(bin_info)
         return bin_info
 
-    def delete_selected(self, *_args: object, **_kwargs: object) -> dict[str, Any]:
-        """Disabled in Stage 4 (scan-only)."""
-        return {
-            "ok": False,
-            "disabled": True,
-            "error": "Move to Bin is disabled in Stage 4 (scan-only).",
-        }
+    def delete_selected(
+        self,
+        item_ids: list[str],
+        page: int = 1,
+        page_size: int = DEFAULT_PAGE_SIZE,
+        category: str = "All",
+        older_than_24h: bool = False,
+    ) -> dict[str, Any]:
+        """Move only ticked scanned items to Recycle Bin (or mocked bin in sandbox mode)."""
+        if self._last_cleaner_full is None:
+            return {"ok": False, "error": "Please scan before deleting files."}
 
-    def empty_recycle_bin(self, *_args: object, **_kwargs: object) -> dict[str, Any]:
-        """Disabled in Stage 4 (scan-only)."""
+        trash_fn = self._sandbox_cleaner.move_to_mock_bin if self._sandbox_cleaner else None
+        log_path = self._sandbox_cleaner.log_path if self._sandbox_cleaner else None
+        allowed_roots = (
+            [self._sandbox_cleaner.temp_dir, self._sandbox_cleaner.cache_dir]
+            if self._sandbox_cleaner is not None
+            else [Path(f["path"]) for f in self._last_cleaner_full.get("scanned_folders", [])]
+        )
+
+        res = delete_cleaner_items(
+            item_ids=list(item_ids or []),
+            scanned_items=self._last_cleaner_full["items"],
+            trash_fn=trash_fn,
+            log_path=log_path,
+            allowed_roots=allowed_roots,
+        )
+
+        deleted_set = set(res.get("deleted_ids", []))
+        if deleted_set:
+            remaining = [
+                it for it in self._last_cleaner_full["items"] if it["id"] not in deleted_set
+            ]
+            cat_map: dict[str, dict[str, Any]] = {}
+            total_bytes = 0
+            for it in remaining:
+                total_bytes += it["size_bytes"]
+                ce = cat_map.setdefault(
+                    it["category"], {"category": it["category"], "count": 0, "bytes": 0}
+                )
+                ce["count"] += 1
+                ce["bytes"] += it["size_bytes"]
+            cat_list = sorted(cat_map.values(), key=lambda c: c["bytes"], reverse=True)
+            self._last_cleaner_full["items"] = remaining
+            self._last_cleaner_full["total_files"] = len(remaining)
+            self._last_cleaner_full["total_bytes"] = total_bytes
+            self._last_cleaner_full["category_totals"] = [
+                {"category": "All", "count": len(remaining), "bytes": total_bytes},
+                *cat_list,
+            ]
+
+        bin_info = self._current_bin_info()
+        self._last_cleaner_full.update(bin_info)
+
+        res["cleaner"] = self._build_cleaner_view(
+            page=page,
+            page_size=page_size,
+            category=category,
+            older_than_24h=bool(older_than_24h),
+        )
+        return res
+
+    def empty_recycle_bin(
+        self,
+        page: int = 1,
+        page_size: int = DEFAULT_PAGE_SIZE,
+        category: str = "All",
+        older_than_24h: bool = False,
+    ) -> dict[str, Any]:
+        """Permanently empty the Recycle Bin (or mocked bin in sandbox mode) after confirmation."""
+        empty_fn = self._sandbox_cleaner.empty_mock_bin if self._sandbox_cleaner else None
+        bin_reader = self._sandbox_cleaner.list_bin if self._sandbox_cleaner else None
+        log_path = self._sandbox_cleaner.log_path if self._sandbox_cleaner else None
+
+        res = run_empty_recycle_bin(
+            empty_fn=empty_fn,
+            bin_reader=bin_reader,
+            log_path=log_path,
+        )
+        if self._last_cleaner_full is not None:
+            for k in (
+                "recycle_bin_count",
+                "recycle_bin_size_bytes",
+                "recycle_bin_size_mb",
+                "recycle_bin_items",
+            ):
+                if k in res:
+                    self._last_cleaner_full[k] = res[k]
+
+        res["cleaner"] = self._build_cleaner_view(
+            page=page,
+            page_size=page_size,
+            category=category,
+            older_than_24h=bool(older_than_24h),
+        )
+        return res
+
+    def get_cleaner_log(self) -> dict[str, Any]:
+        """Return recent lines from cleaner.log for inspection."""
+        log_path = self._sandbox_cleaner.log_path if self._sandbox_cleaner else None
         return {
-            "ok": False,
-            "disabled": True,
-            "error": "Emptying the Recycle Bin is disabled in Stage 4 (scan-only).",
+            "path": str(get_cleaner_log_path(log_path)),
+            "lines": read_cleaner_log(limit=80, log_path=log_path),
         }
 
     def minimize_window(self) -> None:

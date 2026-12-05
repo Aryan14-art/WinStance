@@ -11,6 +11,7 @@ import pystray
 import webview
 
 from backend.api import LaptopManagerAPI
+from backend.cleaner import SandboxCleanerBackend
 from backend.config import (
     APP_TITLE,
     DEFAULT_HEIGHT,
@@ -178,6 +179,11 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Start hidden in the system tray.",
     )
+    parser.add_argument(
+        "--sandbox-cleaner",
+        action="store_true",
+        help="Use isolated dummy folders and a mocked Recycle Bin for safe cleaner testing.",
+    )
     return parser.parse_args()
 
 
@@ -205,6 +211,11 @@ def main() -> None:
     usage_tracker = UsageTracker()
     usage_tracker.start()
 
+    res_dir = get_resource_dir()
+    sandbox_cleaner = (
+        SandboxCleanerBackend(res_dir / "test_sandbox") if args.sandbox_cleaner else None
+    )
+
     runtime = AppRuntime(
         start_minimized=args.minimized,
         guard=guard,
@@ -216,9 +227,9 @@ def main() -> None:
         usage_tracker=usage_tracker,
         on_minimize=runtime.minimize_window,
         on_hide_to_tray=runtime.hide_to_tray,
+        sandbox_cleaner=sandbox_cleaner,
     )
 
-    res_dir = get_resource_dir()
     ui_url = (res_dir / "ui" / "index.html").as_uri()
     icon_path = str(res_dir / "assets" / "app.ico")
 
