@@ -21,6 +21,7 @@ from backend.config import (
     load_settings,
     save_settings,
 )
+from backend.telemetry import TelemetrySampler
 from backend.win32_helpers import (
     SingleInstanceGuard,
     apply_windows11_style,
@@ -33,9 +34,15 @@ from backend.win32_helpers import (
 class AppRuntime:
     """Coordinates window lifecycle, position persistence, tray icon, and single-instance wakeups."""
 
-    def __init__(self, start_minimized: bool, guard: SingleInstanceGuard) -> None:
+    def __init__(
+        self,
+        start_minimized: bool,
+        guard: SingleInstanceGuard,
+        telemetry: TelemetrySampler,
+    ) -> None:
         self.start_minimized = start_minimized
         self.guard = guard
+        self.telemetry = telemetry
         self.window: Optional[webview.Window] = None
         self.hwnd: Optional[int] = None
         self.tray: Optional[pystray.Icon] = None
@@ -107,6 +114,7 @@ class AppRuntime:
         self.persist_window_bounds()
         self.quitting = True
         self._stop_event.set()
+        self.telemetry.stop()
         if self.tray:
             try:
                 self.tray.stop()
@@ -188,8 +196,12 @@ def main() -> None:
     if isinstance(raw_x, (int, float)) and isinstance(raw_y, (int, float)):
         x, y = clamp_window_position(int(raw_x), int(raw_y), width, height)
 
-    runtime = AppRuntime(start_minimized=args.minimized, guard=guard)
+    telemetry = TelemetrySampler(history_seconds=60)
+    telemetry.start()
+
+    runtime = AppRuntime(start_minimized=args.minimized, guard=guard, telemetry=telemetry)
     api = LaptopManagerAPI(
+        telemetry=telemetry,
         on_minimize=runtime.minimize_window,
         on_hide_to_tray=runtime.hide_to_tray,
     )
@@ -226,6 +238,7 @@ def main() -> None:
     finally:
         runtime.quitting = True
         runtime._stop_event.set()
+        telemetry.stop()
         guard.release()
 
 

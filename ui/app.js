@@ -1,6 +1,8 @@
 let state = null;
 let cleanerFilter24h = false;
 let inspectedCleanerId = null;
+let pollInFlight = false;
+let pollTimerId = null;
 const selectedCleanerIds = new Set();
 
 function formatBytes(bytes) {
@@ -38,10 +40,13 @@ function buildChartGridLines(w, h, padY) {
   `;
 }
 
-function valuesToPoints(values, w, h, padY) {
+function valuesToPoints(values, w, h, padY, windowSeconds = 60) {
   const maxVal = 100;
-  return values.map((v, i) => {
-    const x = (i / Math.max(1, values.length - 1)) * w;
+  const series = values.length === 1 ? [values[0], values[0]] : values;
+  const maxIndex = Math.max(series.length - 1, windowSeconds - 1);
+  return series.map((v, i) => {
+    const offsetFromRight = series.length - 1 - i;
+    const x = w - (offsetFromRight / maxIndex) * w;
     const clamped = Math.max(0, Math.min(maxVal, v));
     const y = h - padY - (clamped / maxVal) * (h - padY * 2);
     return [x, y];
@@ -56,8 +61,9 @@ function renderSparkline(svgId, values) {
   const padY = 5;
 
   const pts = valuesToPoints(values, w, h, padY);
+  const startX = pts[0][0].toFixed(1);
   const linePath = pts.map(([x, y], i) => `${i === 0 ? "M" : "L"}${x.toFixed(1)},${y.toFixed(1)}`).join(" ");
-  const areaPath = `${linePath} L${w},${h - padY} L0,${h - padY} Z`;
+  const areaPath = `${linePath} L${w},${h - padY} L${startX},${h - padY} Z`;
   const gradId = `${svgId}-grad`;
 
   svg.innerHTML = `
@@ -83,9 +89,10 @@ function renderOverviewDualChart(cpuValues, ramValues) {
   const cpuPts = valuesToPoints(cpuValues, w, h, padY);
   const ramPts = valuesToPoints(ramValues, w, h, padY);
 
+  const startX = cpuPts[0][0].toFixed(1);
   const cpuLine = cpuPts.map(([x, y], i) => `${i === 0 ? "M" : "L"}${x.toFixed(1)},${y.toFixed(1)}`).join(" ");
   const ramLine = ramPts.map(([x, y], i) => `${i === 0 ? "M" : "L"}${x.toFixed(1)},${y.toFixed(1)}`).join(" ");
-  const cpuArea = `${cpuLine} L${w},${h - padY} L0,${h - padY} Z`;
+  const cpuArea = `${cpuLine} L${w},${h - padY} L${startX},${h - padY} Z`;
 
   svg.innerHTML = `
     <defs>
@@ -119,14 +126,17 @@ function renderOverview(data) {
   document.getElementById("ov-ram-bar").style.width = `${ov.ram_pct}%`;
   document.getElementById("ov-ram-sub").textContent = `${ov.ram_used_gb} / ${ov.ram_total_gb} GB`;
 
+  document.getElementById("ov-gpu-title").textContent = data.device.gpu || "GPU";
   document.getElementById("ov-gpu-pct").textContent = `${ov.gpu_pct}%`;
   document.getElementById("ov-gpu-bar").style.width = `${ov.gpu_pct}%`;
   document.getElementById("ov-gpu-temp").textContent = `Temp: ${ov.gpu_temp}`;
 
+  document.getElementById("ov-disk-sub").textContent = `${ov.disk_type || "Disk"} activity`;
   document.getElementById("ov-disk-pct").textContent = `${ov.disk_pct}%`;
   document.getElementById("ov-disk-bar").style.width = `${ov.disk_pct}%`;
 
-  document.getElementById("ov-battery-pct").textContent = `${ov.battery_pct}%`;
+  document.getElementById("ov-battery-pct").textContent =
+    ov.battery_pct !== null && ov.battery_pct !== undefined ? `${ov.battery_pct}%` : "Not available";
   document.getElementById("ov-battery-state").textContent = ov.battery_state;
   document.getElementById("ov-battery-health").textContent = `Health: ${ov.battery_health}`;
 
@@ -134,6 +144,7 @@ function renderOverview(data) {
   document.getElementById("ov-uptime").textContent = `Session uptime: ${formatMinutes(ov.uptime_today_min)}`;
 
   const drv = ov.primary_drive;
+  document.getElementById("ov-drive-label").textContent = `Primary Drive (${drv.letter})`;
   document.getElementById("ov-drive-free").textContent = `${drv.free_gb} GB free`;
   document.getElementById("ov-drive-used").textContent = `${drv.used_gb} GB used of ${drv.total_gb} GB`;
   document.getElementById("ov-drive-bar").style.width = `${drv.used_pct}%`;
@@ -148,21 +159,28 @@ function renderPerformance(data) {
   const perf = data.performance;
   const ov = data.overview;
 
+  document.getElementById("perf-cpu-label").textContent = `CPU · ${data.device.cpu}`;
   document.getElementById("perf-cpu-val").textContent = `${ov.cpu_pct}%`;
-  document.getElementById("perf-cpu-meta").textContent = `${perf.cpu_freq_ghz} GHz · ${perf.cpu_cores}`;
+  document.getElementById("perf-cpu-meta").textContent = `${perf.cpu_clock_label} · ${perf.cpu_cores}`;
   document.getElementById("perf-cpu-temp").textContent = `Temp: ${ov.cpu_temp}`;
 
+  document.getElementById("perf-ram-label").textContent = `Memory · ${data.device.ram}`;
   document.getElementById("perf-ram-val").textContent = `${ov.ram_pct}%`;
   document.getElementById("perf-ram-meta").textContent = `${ov.ram_used_gb} / ${ov.ram_total_gb} GB`;
 
+  document.getElementById("perf-gpu-label").textContent = `GPU · ${perf.gpu_name || data.device.gpu}`;
   document.getElementById("perf-gpu-val").textContent = `${ov.gpu_pct}%`;
+  const clockPart = perf.gpu_clock_mhz !== null && perf.gpu_clock_mhz !== undefined
+    ? ` · ${perf.gpu_clock_mhz} MHz`
+    : "";
   document.getElementById("perf-gpu-meta").textContent =
-    `${ov.gpu_vram_gb} / ${ov.gpu_vram_total_gb} GB VRAM · ${perf.gpu_clock_mhz} MHz`;
+    `${ov.gpu_vram_gb} / ${ov.gpu_vram_total_gb} GB VRAM${clockPart}`;
   document.getElementById("perf-gpu-temp").textContent = ov.gpu_temp;
 
   document.getElementById("perf-disk-val").textContent = `${ov.disk_pct}%`;
   document.getElementById("perf-disk-meta").textContent =
     `R ${perf.disk_read_mbps} MB/s · W ${perf.disk_write_mbps} MB/s`;
+  document.getElementById("perf-disk-badge").textContent = `${perf.disk_type || "Disk"} · Active time`;
 
   document.querySelectorAll(".perf-window-label").forEach((el) => {
     el.textContent = perf.window_label || "Last 60 seconds";
@@ -183,8 +201,13 @@ function renderUsage(data) {
       ? history.reduce((sum, d) => sum + (d.active_minutes || 0), 0) / history.length
       : 0;
 
+  const liveUptimeMin =
+    usg.live_uptime_min !== undefined && usg.live_uptime_min !== null
+      ? usg.live_uptime_min
+      : data.overview.uptime_today_min;
+
   document.getElementById("usg-today").textContent = formatMinutes(todayRow.active_minutes);
-  document.getElementById("usg-uptime").textContent = formatMinutes(todayRow.uptime_minutes);
+  document.getElementById("usg-uptime").textContent = formatMinutes(liveUptimeMin);
   document.getElementById("usg-avg").textContent = formatMinutes(avgActiveMin);
 
   const maxH = Math.max(1, ...history.map((d) => Math.max(d.uptime_hours, d.active_hours)));
@@ -447,6 +470,25 @@ function wireEvents() {
   });
 }
 
+async function refreshLiveSections() {
+  if (!window.pywebview?.api || pollInFlight || document.hidden) return;
+  pollInFlight = true;
+  try {
+    const fresh = await window.pywebview.api.get_dashboard_state();
+    if (!fresh) return;
+    state = fresh;
+    renderOverview(state);
+    renderPerformance(state);
+    renderStorage(state);
+    const usgUptimeEl = document.getElementById("usg-uptime");
+    if (usgUptimeEl && state.usage?.live_uptime_min !== undefined) {
+      usgUptimeEl.textContent = formatMinutes(state.usage.live_uptime_min);
+    }
+  } finally {
+    pollInFlight = false;
+  }
+}
+
 async function init() {
   wireEvents();
   if (window.pywebview?.api) {
@@ -459,6 +501,11 @@ async function init() {
     renderStorage(state);
     renderCleaner(state);
   }
+
+  pollTimerId = setInterval(refreshLiveSections, 1000);
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) refreshLiveSections();
+  });
 }
 
 window.addEventListener("pywebviewready", init);

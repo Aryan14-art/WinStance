@@ -17,7 +17,7 @@
           </svg>
         </div>
         <span class="app-title">TUF Laptop Manager</span>
-        <span class="stage-pill" id="stage-badge">Stage 1 · Sample Data</span>
+        <span class="stage-pill" id="stage-badge">Stage 2 · Live Telemetry</span>
       </div>
       <div class="window-controls">
         <button id="btn-minimize" class="win-btn" type="button" title="Minimise">
@@ -44,8 +44,8 @@
       <section id="tab-overview" class="tab-panel active">
         <div class="glass-card device-banner">
           <div class="min-w-0">
-            <div class="device-name" id="dev-model">ASUS TUF Gaming A15</div>
-            <div class="device-specs" id="dev-specs">AMD Ryzen 7 7435HS · RTX 3050 4 GB · 16 GB DDR5 · Windows 11</div>
+            <div class="device-name" id="dev-model">Detecting device...</div>
+            <div class="device-specs" id="dev-specs">Loading hardware telemetry...</div>
           </div>
           <label class="toggle-wrap" title="Launch silently to tray when Windows starts (off by default)">
             <span class="toggle-label">Start with Windows</span>
@@ -54,93 +54,98 @@
           </label>
         </div>
 
-        <div class="grid-4">
+        <div class="grid-2">
           <div class="glass-card kpi-card">
-            <div class="kpi-head">
+            <div class="kpi-top-row">
               <span class="kpi-title">CPU</span>
               <span class="kpi-sub" id="ov-cpu-temp">Temp: Not available</span>
             </div>
-            <div class="kpi-value" id="ov-cpu-pct">24%</div>
-            <div class="progress-bar"><div class="progress-fill" id="ov-cpu-bar" style="width: 24%"></div></div>
+            <div class="kpi-value" id="ov-cpu-pct">--%</div>
+            <div class="progress-bar"><div class="progress-fill" id="ov-cpu-bar" style="width: 0%"></div></div>
           </div>
 
           <div class="glass-card kpi-card">
-            <div class="kpi-head">
+            <div class="kpi-top-row">
               <span class="kpi-title">Memory</span>
-              <span class="kpi-sub" id="ov-ram-sub">8.3 / 16.0 GB</span>
+              <span class="kpi-sub" id="ov-ram-sub">-- / -- GB</span>
             </div>
-            <div class="kpi-value" id="ov-ram-pct">52%</div>
-            <div class="progress-bar"><div class="progress-fill" id="ov-ram-bar" style="width: 52%"></div></div>
+            <div class="kpi-value" id="ov-ram-pct">--%</div>
+            <div class="progress-bar"><div class="progress-fill" id="ov-ram-bar" style="width: 0%"></div></div>
           </div>
 
           <div class="glass-card kpi-card">
-            <div class="kpi-head">
-              <span class="kpi-title">RTX 3050</span>
-              <span class="kpi-sub" id="ov-gpu-temp">Temp: 46 °C</span>
+            <div class="kpi-top-row">
+              <span class="kpi-title" id="ov-gpu-title">GPU</span>
+              <span class="kpi-sub" id="ov-gpu-temp">Temp: Not available</span>
             </div>
-            <div class="kpi-value" id="ov-gpu-pct">14%</div>
-            <div class="progress-bar"><div class="progress-fill" id="ov-gpu-bar" style="width: 14%"></div></div>
+            <div class="kpi-value" id="ov-gpu-pct">--%</div>
+            <div class="progress-bar"><div class="progress-fill" id="ov-gpu-bar" style="width: 0%"></div></div>
           </div>
 
           <div class="glass-card kpi-card">
-            <div class="kpi-head">
+            <div class="kpi-top-row">
               <span class="kpi-title">Disk Active Time</span>
-              <span class="kpi-sub">NVMe activity</span>
+              <span class="kpi-sub" id="ov-disk-sub">Disk activity</span>
             </div>
-            <div class="kpi-value" id="ov-disk-pct">6%</div>
-            <div class="progress-bar"><div class="progress-fill" id="ov-disk-bar" style="width: 6%"></div></div>
+            <div class="kpi-value" id="ov-disk-pct">--%</div>
+            <div class="progress-bar"><div class="progress-fill" id="ov-disk-bar" style="width: 0%"></div></div>
           </div>
         </div>
 
-        <div class="grid-3">
+        <div class="grid-2">
           <div class="glass-card info-card">
             <div class="card-label">Battery</div>
-            <div class="info-primary" id="ov-battery-pct">84%</div>
-            <div class="info-secondary" id="ov-battery-state">Plugged in · Charging</div>
-            <div class="info-meta" id="ov-battery-health">Health: 91% (43.7 / 48.0 Wh)</div>
+            <div class="info-primary" id="ov-battery-pct">--%</div>
+            <div class="info-secondary" id="ov-battery-state">--</div>
+            <div class="info-meta" id="ov-battery-health">Health: Not available</div>
           </div>
 
           <div class="glass-card info-card">
-            <div class="card-label">Active Screen Time</div>
-            <div class="info-primary" id="ov-screen-time">3h 42m</div>
-            <div class="info-secondary" id="ov-uptime">Session uptime: 5h 18m</div>
-            <div class="info-meta">Excludes idle (&ge;5m), locked &amp; sleep</div>
-          </div>
-
-          <div class="glass-card info-card">
-            <div class="card-label">Primary Drive (C:)</div>
-            <div class="info-primary" id="ov-drive-free">286 GB free</div>
-            <div class="info-secondary" id="ov-drive-used">190 GB used of 476 GB</div>
-            <div class="progress-bar drive-bar-mt">
-              <div class="progress-fill" id="ov-drive-bar" style="width: 39.9%"></div>
+            <div class="card-label-row">
+              <span class="card-label">Active Screen Time</span>
+              <span class="badge-sample">Sample data</span>
             </div>
+            <div class="info-primary" id="ov-screen-time">--</div>
+            <div class="info-secondary" id="ov-uptime">Session uptime: --</div>
+            <div class="info-meta">Excludes idle (&ge;5m), locked &amp; sleep</div>
           </div>
         </div>
 
-        <div class="glass-card ov-chart-card">
-          <div class="ov-chart-head">
-            <div class="ov-chart-title-wrap">
-              <span class="card-label">CPU &amp; Memory</span>
-              <span class="muted small" id="ov-chart-window">Last 60 seconds</span>
-            </div>
-            <div class="legend-row">
-              <span class="legend-item">
-                <span class="legend-swatch legend-cpu"></span>
-                CPU <strong id="ov-chart-cpu-now">24%</strong>
-              </span>
-              <span class="legend-item">
-                <span class="legend-swatch legend-ram"></span>
-                Memory <strong id="ov-chart-ram-now">52%</strong>
-              </span>
+        <div class="grid-2">
+          <div class="glass-card info-card">
+            <div class="card-label" id="ov-drive-label">Primary Drive (C:)</div>
+            <div class="info-primary" id="ov-drive-free">-- GB free</div>
+            <div class="info-secondary" id="ov-drive-used">-- GB used of -- GB</div>
+            <div class="progress-bar drive-bar-mt">
+              <div class="progress-fill" id="ov-drive-bar" style="width: 0%"></div>
             </div>
           </div>
-          <div class="chart-with-axis">
-            <div class="y-axis">
-              <span>100%</span>
-              <span>50%</span>
-              <span>0%</span>
+
+          <div class="glass-card ov-chart-card">
+            <div class="ov-chart-head">
+              <div class="ov-chart-title-wrap">
+                <span class="card-label">CPU &amp; Memory</span>
+                <span class="muted small" id="ov-chart-window">Last 60 seconds</span>
+              </div>
+              <div class="legend-row">
+                <span class="legend-item">
+                  <span class="legend-swatch legend-cpu"></span>
+                  CPU <strong id="ov-chart-cpu-now">--%</strong>
+                </span>
+                <span class="legend-item">
+                  <span class="legend-swatch legend-ram"></span>
+                  Memory <strong id="ov-chart-ram-now">--%</strong>
+                </span>
+              </div>
             </div>
-            <svg class="sparkline sparkline-ov" id="chart-overview-dual" viewBox="0 0 360 72" preserveAspectRatio="none"></svg>
+            <div class="chart-with-axis">
+              <div class="y-axis">
+                <span>100%</span>
+                <span>50%</span>
+                <span>0%</span>
+              </div>
+              <svg class="sparkline sparkline-ov" id="chart-overview-dual" viewBox="0 0 360 72" preserveAspectRatio="none"></svg>
+            </div>
           </div>
         </div>
       </section>
@@ -151,8 +156,8 @@
           <div class="glass-card chart-card">
             <div class="chart-header">
               <div class="min-w-0">
-                <div class="card-label">CPU · Ryzen 7 7435HS</div>
-                <div class="chart-stat"><span id="perf-cpu-val">24%</span> <span class="muted" id="perf-cpu-meta">3.85 GHz · 8C / 16T</span></div>
+                <div class="card-label" id="perf-cpu-label">CPU</div>
+                <div class="chart-stat"><span id="perf-cpu-val">--%</span> <span class="muted" id="perf-cpu-meta">--</span></div>
               </div>
               <span class="badge-muted" id="perf-cpu-temp">Temp: Not available</span>
             </div>
@@ -169,8 +174,8 @@
           <div class="glass-card chart-card">
             <div class="chart-header">
               <div class="min-w-0">
-                <div class="card-label">Memory · 16 GB DDR5</div>
-                <div class="chart-stat"><span id="perf-ram-val">52%</span> <span class="muted" id="perf-ram-meta">8.3 / 16.0 GB</span></div>
+                <div class="card-label" id="perf-ram-label">Memory</div>
+                <div class="chart-stat"><span id="perf-ram-val">--%</span> <span class="muted" id="perf-ram-meta">-- / -- GB</span></div>
               </div>
               <span class="badge-accent">In Use</span>
             </div>
@@ -187,10 +192,10 @@
           <div class="glass-card chart-card">
             <div class="chart-header">
               <div class="min-w-0">
-                <div class="card-label">GPU · RTX 3050 Laptop (4 GB)</div>
-                <div class="chart-stat"><span id="perf-gpu-val">14%</span> <span class="muted" id="perf-gpu-meta">1.1 / 4.0 GB VRAM · 1125 MHz</span></div>
+                <div class="card-label" id="perf-gpu-label">GPU</div>
+                <div class="chart-stat"><span id="perf-gpu-val">--%</span> <span class="muted" id="perf-gpu-meta">--</span></div>
               </div>
-              <span class="badge-accent" id="perf-gpu-temp">46 °C</span>
+              <span class="badge-accent" id="perf-gpu-temp">Not available</span>
             </div>
             <div class="chart-with-axis">
               <div class="y-axis"><span>100%</span><span>50%</span><span>0%</span></div>
@@ -206,9 +211,9 @@
             <div class="chart-header">
               <div class="min-w-0">
                 <div class="card-label">Disk Active Time</div>
-                <div class="chart-stat"><span id="perf-disk-val">6%</span> <span class="muted" id="perf-disk-meta">R 18.4 MB/s · W 6.2 MB/s</span></div>
+                <div class="chart-stat"><span id="perf-disk-val">--%</span> <span class="muted" id="perf-disk-meta">R 0.0 MB/s · W 0.0 MB/s</span></div>
               </div>
-              <span class="badge-muted">Active time</span>
+              <span class="badge-muted" id="perf-disk-badge">Active time</span>
             </div>
             <div class="chart-with-axis">
               <div class="y-axis"><span>100%</span><span>50%</span><span>0%</span></div>
@@ -226,16 +231,22 @@
       <section id="tab-usage" class="tab-panel">
         <div class="grid-3">
           <div class="glass-card mini-stat">
-            <span class="card-label">Today's Screen Time</span>
-            <strong id="usg-today">3h 42m</strong>
+            <div class="card-label-row">
+              <span class="card-label">Today's Screen Time</span>
+              <span class="badge-sample">Sample data</span>
+            </div>
+            <strong id="usg-today">--</strong>
           </div>
           <div class="glass-card mini-stat">
             <span class="card-label">Current Uptime</span>
-            <strong id="usg-uptime">5h 18m</strong>
+            <strong id="usg-uptime">--</strong>
           </div>
           <div class="glass-card mini-stat">
-            <span class="card-label">7-Day Daily Avg</span>
-            <strong id="usg-avg">4h 10m</strong>
+            <div class="card-label-row">
+              <span class="card-label">7-Day Daily Avg</span>
+              <span class="badge-sample">Sample data</span>
+            </div>
+            <strong id="usg-avg">--</strong>
           </div>
         </div>
 
@@ -243,7 +254,10 @@
           <div class="glass-card">
             <div class="section-head">
               <div>
-                <span class="card-label">Last 7 Days (Ending Today)</span>
+                <div class="card-label-row">
+                  <span class="card-label">Last 7 Days (Ending Today)</span>
+                  <span class="badge-sample">Sample data</span>
+                </div>
                 <div class="legend-row legend-mt">
                   <span class="legend-item"><span class="legend-swatch legend-active"></span>Active</span>
                   <span class="legend-item"><span class="legend-swatch legend-uptime"></span>Uptime</span>
@@ -256,7 +270,10 @@
 
           <div class="glass-card">
             <div class="section-head">
-              <span class="card-label">Foreground Apps Today</span>
+              <div class="card-label-row">
+                <span class="card-label">Foreground Apps Today</span>
+                <span class="badge-sample">Sample data</span>
+              </div>
               <span class="muted small">Process only</span>
             </div>
             <div id="top-apps-list" class="apps-list"></div>
@@ -272,14 +289,14 @@
         <div class="glass-card drive-card total-storage-card">
           <div class="drive-top">
             <div class="drive-title">Total Storage (All Drives)</div>
-            <span class="badge-accent" id="storage-total-pct">42% used</span>
+            <span class="badge-accent" id="storage-total-pct">--% used</span>
           </div>
           <div class="progress-bar">
-            <div class="progress-fill" id="storage-total-bar" style="width: 42%"></div>
+            <div class="progress-fill" id="storage-total-bar" style="width: 0%"></div>
           </div>
           <div class="drive-stats">
-            <span id="storage-total-used">602 GB used</span>
-            <span id="storage-total-free">827 GB free of 1,429 GB</span>
+            <span id="storage-total-used">-- GB used</span>
+            <span id="storage-total-free">-- GB free of -- GB</span>
           </div>
         </div>
         <div id="drives-container" class="drives-stack"></div>

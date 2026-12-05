@@ -309,13 +309,14 @@ body {
 .kpi-card {
   display: flex;
   flex-direction: column;
-  gap: 5px;
+  gap: 4px;
 }
 
-.kpi-head {
+.kpi-top-row {
   display: flex;
-  flex-direction: column;
-  gap: 1px;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
 }
 
 .kpi-title,
@@ -327,6 +328,25 @@ body {
   letter-spacing: 0.045em;
 }
 
+.card-label-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.badge-sample {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.09);
+  color: var(--text-secondary);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
 .kpi-sub {
   font-size: 11px;
   color: var(--text-muted);
@@ -336,7 +356,7 @@ body {
 }
 
 .kpi-value {
-  font-size: 22px;
+  font-size: 20px;
   font-weight: 600;
   line-height: 1.1;
 }
@@ -780,6 +800,14 @@ button {
   font-weight: 600;
 }
 
+.btn-accent:disabled {
+  background: rgba(148, 163, 184, 0.16);
+  border-color: rgba(148, 163, 184, 0.24);
+  color: #7c8ea4;
+  opacity: 1;
+  cursor: not-allowed;
+}
+
 .btn-danger-outline {
   background: var(--danger-dim);
   color: var(--danger);
@@ -787,7 +815,7 @@ button {
 }
 
 button:disabled {
-  opacity: 0.42;
+  opacity: 0.45;
   cursor: not-allowed;
 }
 
@@ -959,12 +987,9 @@ button:disabled {
   z-index: 30;
 }
 
-/* Responsive safety for compact window / higher DPI scaling */
-@media (max-width: 740px) {
-  .grid-4 {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-
+/* Responsive safety only when window is really narrow */
+@media (max-width: 520px) {
+  .grid-4,
   .grid-3,
   .grid-2,
   .grid-2-asym {
