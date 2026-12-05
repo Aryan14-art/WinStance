@@ -57,18 +57,15 @@ function showToast(message) {
   window._toastTimer = setTimeout(() => toast.classList.add("hidden"), 2600);
 }
 
-function buildChartGridLines(w, h, padY) {
-  const top = padY;
-  const mid = h / 2;
-  const bot = h - padY;
+function buildChartGridLines(w, h) {
   return `
-    <line x1="0" y1="${top}" x2="${w}" y2="${top}" stroke="rgba(255,255,255,0.08)" stroke-dasharray="3 3" stroke-width="1" />
-    <line x1="0" y1="${mid}" x2="${w}" y2="${mid}" stroke="rgba(255,255,255,0.08)" stroke-dasharray="3 3" stroke-width="1" />
-    <line x1="0" y1="${bot}" x2="${w}" y2="${bot}" stroke="rgba(255,255,255,0.10)" stroke-width="1" />
+    <line x1="0" y1="0" x2="${w}" y2="0" stroke="#2C2E33" stroke-dasharray="3 3" stroke-width="1" vector-effect="non-scaling-stroke" />
+    <line x1="0" y1="${h / 2}" x2="${w}" y2="${h / 2}" stroke="#2C2E33" stroke-dasharray="3 3" stroke-width="1" vector-effect="non-scaling-stroke" />
+    <line x1="0" y1="${h}" x2="${w}" y2="${h}" stroke="#2C2E33" stroke-width="1" vector-effect="non-scaling-stroke" />
   `;
 }
 
-function valuesToPoints(values, w, h, padY, windowSeconds = 60) {
+function valuesToPoints(values, w, h, windowSeconds = 60) {
   const maxVal = 100;
   const series = values.length === 1 ? [values[0], values[0]] : values;
   const maxIndex = Math.max(series.length - 1, windowSeconds - 1);
@@ -76,7 +73,7 @@ function valuesToPoints(values, w, h, padY, windowSeconds = 60) {
     const offsetFromRight = series.length - 1 - i;
     const x = w - (offsetFromRight / maxIndex) * w;
     const clamped = Math.max(0, Math.min(maxVal, v));
-    const y = h - padY - (clamped / maxVal) * (h - padY * 2);
+    const y = h - (clamped / maxVal) * h;
     return [x, y];
   });
 }
@@ -85,25 +82,24 @@ function renderSparkline(svgId, values) {
   const svg = document.getElementById(svgId);
   if (!svg || !values || values.length === 0) return;
   const w = 300;
-  const h = 76;
-  const padY = 5;
+  const h = 100;
 
-  const pts = valuesToPoints(values, w, h, padY);
+  const pts = valuesToPoints(values, w, h);
   const startX = pts[0][0].toFixed(1);
   const linePath = pts.map(([x, y], i) => `${i === 0 ? "M" : "L"}${x.toFixed(1)},${y.toFixed(1)}`).join(" ");
-  const areaPath = `${linePath} L${w},${h - padY} L${startX},${h - padY} Z`;
+  const areaPath = `${linePath} L${w},${h} L${startX},${h} Z`;
   const gradId = `${svgId}-grad`;
 
   svg.innerHTML = `
     <defs>
       <linearGradient id="${gradId}" x1="0" y1="0" x2="0" y2="1">
-        <stop offset="0%" stop-color="#60CDFF" stop-opacity="0.35" />
-        <stop offset="100%" stop-color="#60CDFF" stop-opacity="0.03" />
+        <stop offset="0%" stop-color="#FF3B52" stop-opacity="0.30" />
+        <stop offset="100%" stop-color="#FF3B52" stop-opacity="0.02" />
       </linearGradient>
     </defs>
-    ${buildChartGridLines(w, h, padY)}
+    ${buildChartGridLines(w, h)}
     <path d="${areaPath}" fill="url(#${gradId})" />
-    <path d="${linePath}" fill="none" stroke="#60CDFF" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
+    <path d="${linePath}" fill="none" stroke="#FF3B52" stroke-width="2" vector-effect="non-scaling-stroke" stroke-linecap="round" stroke-linejoin="round" />
   `;
 }
 
@@ -111,29 +107,79 @@ function renderOverviewDualChart(cpuValues, ramValues) {
   const svg = document.getElementById("chart-overview-dual");
   if (!svg || !cpuValues?.length || !ramValues?.length) return;
   const w = 360;
-  const h = 72;
-  const padY = 5;
+  const h = 100;
 
-  const cpuPts = valuesToPoints(cpuValues, w, h, padY);
-  const ramPts = valuesToPoints(ramValues, w, h, padY);
+  const cpuPts = valuesToPoints(cpuValues, w, h);
+  const ramPts = valuesToPoints(ramValues, w, h);
 
   const startX = cpuPts[0][0].toFixed(1);
   const cpuLine = cpuPts.map(([x, y], i) => `${i === 0 ? "M" : "L"}${x.toFixed(1)},${y.toFixed(1)}`).join(" ");
   const ramLine = ramPts.map(([x, y], i) => `${i === 0 ? "M" : "L"}${x.toFixed(1)},${y.toFixed(1)}`).join(" ");
-  const cpuArea = `${cpuLine} L${w},${h - padY} L${startX},${h - padY} Z`;
+  const cpuArea = `${cpuLine} L${w},${h} L${startX},${h} Z`;
 
   svg.innerHTML = `
     <defs>
       <linearGradient id="ov-cpu-grad" x1="0" y1="0" x2="0" y2="1">
-        <stop offset="0%" stop-color="#60CDFF" stop-opacity="0.32" />
-        <stop offset="100%" stop-color="#60CDFF" stop-opacity="0.02" />
+        <stop offset="0%" stop-color="#FF3B52" stop-opacity="0.32" />
+        <stop offset="100%" stop-color="#FF3B52" stop-opacity="0.02" />
       </linearGradient>
     </defs>
-    ${buildChartGridLines(w, h, padY)}
+    ${buildChartGridLines(w, h)}
     <path d="${cpuArea}" fill="url(#ov-cpu-grad)" />
-    <path d="${ramLine}" fill="none" stroke="rgba(226, 232, 240, 0.78)" stroke-width="1.8" stroke-dasharray="4 3" stroke-linecap="round" />
-    <path d="${cpuLine}" fill="none" stroke="#60CDFF" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
+    <path d="${ramLine}" fill="none" stroke="#A6A8AD" stroke-width="1.8" vector-effect="non-scaling-stroke" stroke-dasharray="4 3" stroke-linecap="round" />
+    <path d="${cpuLine}" fill="none" stroke="#FF3B52" stroke-width="2.2" vector-effect="non-scaling-stroke" stroke-linecap="round" stroke-linejoin="round" />
   `;
+}
+
+function setRingGauge(arcId, pct) {
+  const arc = document.getElementById(arcId);
+  if (!arc) return;
+  const circumference = 2 * Math.PI * 27;
+  const clamped = Math.max(0, Math.min(100, Number(pct) || 0));
+  const offset = circumference * (1 - clamped / 100);
+  arc.style.strokeDasharray = circumference.toFixed(2);
+  arc.style.strokeDashoffset = offset.toFixed(2);
+}
+
+function getVisibleProcessRowLimit(listEl) {
+  const h = listEl?.clientHeight || 0;
+  if (h <= 0) return window.innerWidth >= 960 && window.innerHeight >= 660 ? 10 : 5;
+  return Math.max(4, Math.min(10, Math.floor(h / 20)));
+}
+
+function renderTopProcesses(procs) {
+  const cpuEl = document.getElementById("ov-procs-cpu");
+  const memEl = document.getElementById("ov-procs-mem");
+  if (!cpuEl || !memEl) return;
+
+  const cpuLimit = getVisibleProcessRowLimit(cpuEl);
+  const memLimit = getVisibleProcessRowLimit(memEl);
+  const byCpu = (procs?.by_cpu || []).slice(0, cpuLimit);
+  const byMem = (procs?.by_memory || []).slice(0, memLimit);
+
+  cpuEl.innerHTML = byCpu.length
+    ? byCpu
+        .map(
+          (p) => `
+          <div class="proc-row" title="${escapeHtml(p.name)}">
+            <span class="proc-name">${escapeHtml(p.name)}</span>
+            <span class="proc-val">${Number(p.cpu_pct).toFixed(1)}%</span>
+          </div>`
+        )
+        .join("")
+    : `<div class="muted small">Sampling...</div>`;
+
+  memEl.innerHTML = byMem.length
+    ? byMem
+        .map(
+          (p) => `
+          <div class="proc-row" title="${escapeHtml(p.name)}">
+            <span class="proc-name">${escapeHtml(p.name)}</span>
+            <span class="proc-val">${Math.round(p.mem_mb)} MB</span>
+          </div>`
+        )
+        .join("")
+    : `<div class="muted small">Sampling...</div>`;
 }
 
 function renderOverview(data) {
@@ -147,21 +193,21 @@ function renderOverview(data) {
   document.getElementById("toggle-startup").checked = Boolean(data.settings?.start_with_windows);
 
   document.getElementById("ov-cpu-pct").textContent = `${ov.cpu_pct}%`;
-  document.getElementById("ov-cpu-bar").style.width = `${ov.cpu_pct}%`;
+  setRingGauge("ring-cpu", ov.cpu_pct);
   document.getElementById("ov-cpu-temp").textContent = `Temp: ${ov.cpu_temp}`;
 
   document.getElementById("ov-ram-pct").textContent = `${ov.ram_pct}%`;
-  document.getElementById("ov-ram-bar").style.width = `${ov.ram_pct}%`;
+  setRingGauge("ring-ram", ov.ram_pct);
   document.getElementById("ov-ram-sub").textContent = `${ov.ram_used_gb} / ${ov.ram_total_gb} GB`;
 
   document.getElementById("ov-gpu-title").textContent = data.device.gpu || "GPU";
   document.getElementById("ov-gpu-pct").textContent = `${ov.gpu_pct}%`;
-  document.getElementById("ov-gpu-bar").style.width = `${ov.gpu_pct}%`;
+  setRingGauge("ring-gpu", ov.gpu_pct);
   document.getElementById("ov-gpu-temp").textContent = `Temp: ${ov.gpu_temp}`;
 
   document.getElementById("ov-disk-sub").textContent = `${ov.disk_type || "Disk"} activity`;
   document.getElementById("ov-disk-pct").textContent = `${ov.disk_pct}%`;
-  document.getElementById("ov-disk-bar").style.width = `${ov.disk_pct}%`;
+  setRingGauge("ring-disk", ov.disk_pct);
 
   document.getElementById("ov-battery-pct").textContent =
     ov.battery_pct !== null && ov.battery_pct !== undefined ? `${ov.battery_pct}%` : "Not available";
@@ -182,6 +228,7 @@ function renderOverview(data) {
   document.getElementById("ov-chart-cpu-now").textContent = `${ov.cpu_pct}%`;
   document.getElementById("ov-chart-ram-now").textContent = `${ov.ram_pct}%`;
   renderOverviewDualChart(perf.cpu_history, perf.ram_history);
+  renderTopProcesses(ov.top_processes);
 }
 
 function renderPerformance(data) {
@@ -307,6 +354,21 @@ function renderUsage(data) {
     .join("");
 }
 
+function buildDonutSvg(usedPct) {
+  const r = 27;
+  const circ = 2 * Math.PI * r;
+  const clamped = Math.max(0, Math.min(100, Number(usedPct) || 0));
+  const offset = circ * (1 - clamped / 100);
+  return `
+    <div class="drive-donut-wrap">
+      <svg class="ring-svg" viewBox="0 0 68 68" aria-hidden="true">
+        <circle class="ring-track" cx="34" cy="34" r="${r}" />
+        <circle class="ring-arc" cx="34" cy="34" r="${r}" style="stroke-dasharray:${circ.toFixed(2)}; stroke-dashoffset:${offset.toFixed(2)};" />
+      </svg>
+    </div>
+  `;
+}
+
 function renderStorage(data) {
   const drives = data.storage.drives || [];
   const totalUsed = drives.reduce((s, d) => s + d.used_gb, 0);
@@ -316,23 +378,34 @@ function renderStorage(data) {
 
   document.getElementById("storage-total-pct").textContent = `${totalPct.toFixed(0)}% used`;
   document.getElementById("storage-total-bar").style.width = `${totalPct.toFixed(1)}%`;
+  setRingGauge("ring-storage-total", totalPct);
   document.getElementById("storage-total-used").textContent = `${totalUsed.toFixed(0)} GB used`;
-  document.getElementById("storage-total-free").textContent =
-    `${totalFree.toFixed(0)} GB free of ${totalCap.toLocaleString(undefined, { maximumFractionDigits: 0 })} GB`;
+  document.getElementById("storage-total-free").textContent = `${totalFree.toFixed(0)} GB free`;
+  document.getElementById("storage-total-cap").textContent =
+    `${totalCap.toLocaleString(undefined, { maximumFractionDigits: 0 })} GB total`;
 
   const container = document.getElementById("drives-container");
   container.innerHTML = drives
     .map(
       (d) => `
-      <div class="glass-card drive-card">
+      <div class="card drive-card">
         <div class="drive-top">
-          <div class="drive-title">${d.letter} ${d.label}</div>
-          <span class="badge-muted">${d.fs} · ${d.used_pct.toFixed(0)}% used</span>
+          <div>
+            <div class="drive-title">${escapeHtml(d.letter)} ${escapeHtml(d.label)}</div>
+            <div class="muted small">${escapeHtml(d.fs)} Volume</div>
+          </div>
+          <span class="badge-accent">${d.used_pct.toFixed(0)}% used</span>
         </div>
-        <div class="progress-bar"><div class="progress-fill" style="width:${d.used_pct}%"></div></div>
-        <div class="drive-stats">
-          <span>${d.used_gb} GB used</span>
-          <span>${d.free_gb} GB free of ${d.total_gb} GB</span>
+        <div class="drive-visual-row">
+          ${buildDonutSvg(d.used_pct)}
+          <div class="drive-metrics-col">
+            <div class="drive-big-nums">${d.used_gb} GB used <span class="muted">·</span> ${d.free_gb} GB free</div>
+            <div class="progress-bar"><div class="progress-fill" style="width:${d.used_pct}%"></div></div>
+            <div class="drive-legend-row">
+              <span class="legend-item"><span class="legend-swatch legend-cpu"></span>Used (${d.used_pct.toFixed(1)}%)</span>
+              <span class="legend-item"><span class="legend-swatch legend-uptime"></span>Free of ${d.total_gb} GB</span>
+            </div>
+          </div>
         </div>
       </div>
     `
@@ -384,7 +457,9 @@ function updateSelectionSummary() {
     `Selected: ${count} ${count === 1 ? "file" : "files"} (${formatBytes(totalBytes)})`;
 
   const btn = document.getElementById("btn-delete-selected");
-  btn.textContent = `Move to Bin (${count})`;
+  const btnLbl = document.getElementById("btn-delete-label");
+  if (btnLbl) btnLbl.textContent = `Move to Bin (${count})`;
+  else btn.textContent = `Move to Bin (${count})`;
   btn.disabled = count === 0 || !state?.cleaner?.deletion_enabled;
 
   syncSelectAllCheckbox(getVisibleCleanerItems());
@@ -495,7 +570,9 @@ function renderCleaner(data) {
   }
 
   const binCount = cleaner.recycle_bin_count || 0;
-  document.getElementById("btn-empty-bin").textContent = `View Recycle Bin (${binCount})`;
+  const binLbl = document.getElementById("btn-bin-label");
+  if (binLbl) binLbl.textContent = `View Recycle Bin (${binCount})`;
+  else document.getElementById("btn-empty-bin").textContent = `View Recycle Bin (${binCount})`;
   document.getElementById("btn-confirm-empty-bin").disabled = binCount === 0 || !cleaner.deletion_enabled;
 
   renderBrowserWarning(cleaner);
@@ -602,6 +679,20 @@ async function loadCleanerPage(page) {
   renderCleaner(state);
 }
 
+function applyMaximizeUI(maximized) {
+  const shell = document.getElementById("app-shell");
+  const btn = document.getElementById("btn-maximize");
+  const iconMax = document.getElementById("icon-maximize");
+  const iconRes = document.getElementById("icon-restore");
+  if (!shell || !btn || !iconMax || !iconRes) return;
+
+  shell.classList.toggle("maximized", Boolean(maximized));
+  iconMax.classList.toggle("hidden", Boolean(maximized));
+  iconRes.classList.toggle("hidden", !maximized);
+  btn.title = maximized ? "Restore" : "Maximise";
+  btn.setAttribute("aria-label", maximized ? "Restore" : "Maximise");
+}
+
 function wireEvents() {
   document.querySelectorAll(".tab-btn").forEach((btn) => {
     btn.addEventListener("click", () => {
@@ -618,6 +709,89 @@ function wireEvents() {
 
   document.getElementById("btn-minimize").addEventListener("click", () => {
     window.pywebview?.api.minimize_window();
+  });
+
+  async function handleToggleMaximize() {
+    if (!window.pywebview?.api) return;
+    const res = await window.pywebview.api.toggle_maximize();
+    applyMaximizeUI(res?.maximized);
+  }
+
+  document.getElementById("btn-maximize").addEventListener("click", handleToggleMaximize);
+
+  let resizeSyncTimer = null;
+  window.addEventListener("resize", () => {
+    if (state?.overview?.top_processes) {
+      renderTopProcesses(state.overview.top_processes);
+    }
+    clearTimeout(resizeSyncTimer);
+    resizeSyncTimer = setTimeout(async () => {
+      if (!window.pywebview?.api) return;
+      const res = await window.pywebview.api.get_window_state();
+      applyMaximizeUI(res?.maximized);
+    }, 120);
+  });
+
+  const EDGE_PX = 6;
+  const CORNER_PX = 12;
+  function getResizeHitTest(e) {
+    const shell = document.getElementById("app-shell");
+    if (shell?.classList.contains("maximized")) return null;
+    const w = window.innerWidth;
+    const h = window.innerHeight;
+    const x = e.clientX;
+    const y = e.clientY;
+    const nearLeft = x <= CORNER_PX;
+    const nearRight = x >= w - CORNER_PX;
+    const nearTop = y <= CORNER_PX;
+    const nearBottom = y >= h - CORNER_PX;
+
+    if (nearTop && nearLeft) return { ht: 13, cursor: "nwse-resize" };
+    if (nearTop && nearRight) return { ht: 14, cursor: "nesw-resize" };
+    if (nearBottom && nearLeft) return { ht: 16, cursor: "nesw-resize" };
+    if (nearBottom && nearRight) return { ht: 17, cursor: "nwse-resize" };
+
+    if (x <= EDGE_PX) return { ht: 10, cursor: "ew-resize" };
+    if (x >= w - EDGE_PX) return { ht: 11, cursor: "ew-resize" };
+    if (y <= EDGE_PX) return { ht: 12, cursor: "ns-resize" };
+    if (y >= h - EDGE_PX) return { ht: 15, cursor: "ns-resize" };
+    return null;
+  }
+
+  let lastResizeCursor = "";
+  window.addEventListener("mousemove", (e) => {
+    const hit = getResizeHitTest(e);
+    const nextCursor = hit ? hit.cursor : "";
+    if (nextCursor !== lastResizeCursor) {
+      lastResizeCursor = nextCursor;
+      document.documentElement.style.cursor = nextCursor;
+    }
+  });
+
+  window.addEventListener(
+    "mousedown",
+    (e) => {
+      if (e.button !== 0) return;
+      const hit = getResizeHitTest(e);
+      if (hit && window.pywebview?.api) {
+        e.preventDefault();
+        e.stopPropagation();
+        window.pywebview.api.start_resize(hit.ht);
+      }
+    },
+    true
+  );
+
+  document.getElementById("titlebar-drag").addEventListener("mousedown", (e) => {
+    if (e.button !== 0 || getResizeHitTest(e)) return;
+    e.preventDefault();
+    if (e.detail === 2) {
+      handleToggleMaximize();
+      return;
+    }
+    if (e.detail === 1 && window.pywebview?.api) {
+      window.pywebview.api.start_drag();
+    }
   });
 
   document.getElementById("btn-close").addEventListener("click", () => {

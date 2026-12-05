@@ -9,11 +9,11 @@ from pathlib import Path
 from typing import Any
 
 APP_NAME = "LaptopManager"
-APP_TITLE = "TUF Laptop Manager"
+APP_TITLE = "Laptop Manager"
 DEFAULT_WIDTH = 780
 DEFAULT_HEIGHT = 540
-MIN_WIDTH = 720
-MIN_HEIGHT = 500
+MIN_WIDTH = 440
+MIN_HEIGHT = 440
 
 
 def get_resource_dir() -> Path:

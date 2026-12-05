@@ -7,7 +7,7 @@ import sys
 import winreg
 
 RUN_KEY_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
-APP_RUN_NAME = "TUF Laptop Manager"
+APP_RUN_NAME = "Laptop Manager"
 
 
 def build_startup_command() -> str:

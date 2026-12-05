@@ -6,6 +6,7 @@ from collections import deque
 import ctypes
 from ctypes import wintypes
 import json
+import os
 import platform
 import subprocess
 import sys
@@ -22,8 +23,12 @@ except ImportError:  # pragma: no cover
     pynvml = None  # type: ignore[assignment]
 
 kernel32 = ctypes.windll.kernel32
+ntdll = ctypes.windll.ntdll
 pdh = ctypes.windll.pdh
 setupapi = ctypes.windll.setupapi
+
+SystemProcessInformation = 5
+STATUS_INFO_LENGTH_MISMATCH = 0xC0000004
 
 setupapi.SetupDiGetClassDevsW.restype = ctypes.c_void_p
 kernel32.CreateFileW.restype = wintypes.HANDLE
@@ -124,6 +129,40 @@ class PDH_FMT_COUNTERVALUE(ctypes.Structure):
         ("CStatus", wintypes.DWORD),
         ("padding", wintypes.DWORD),
         ("value", _VALUE),
+    ]
+
+
+class _UNICODE_STRING(ctypes.Structure):
+    _fields_ = [
+        ("Length", wintypes.USHORT),
+        ("MaximumLength", wintypes.USHORT),
+        ("Buffer", wintypes.LPWSTR),
+    ]
+
+
+class _SYSTEM_PROCESS_INFORMATION(ctypes.Structure):
+    _fields_ = [
+        ("NextEntryOffset", wintypes.ULONG),
+        ("NumberOfThreads", wintypes.ULONG),
+        ("WorkingSetPrivateSize", ctypes.c_int64),
+        ("HardFaultCount", wintypes.ULONG),
+        ("NumberOfThreadsHighWatermark", wintypes.ULONG),
+        ("CycleTime", ctypes.c_uint64),
+        ("CreateTime", ctypes.c_int64),
+        ("UserTime", ctypes.c_int64),
+        ("KernelTime", ctypes.c_int64),
+        ("ImageName", _UNICODE_STRING),
+        ("BasePriority", wintypes.LONG),
+        ("UniqueProcessId", ctypes.c_void_p),
+        ("InheritedFromUniqueProcessId", ctypes.c_void_p),
+        ("HandleCount", wintypes.ULONG),
+        ("SessionId", wintypes.ULONG),
+        ("UniqueProcessKey", ctypes.c_size_t),
+        ("PeakVirtualSize", ctypes.c_size_t),
+        ("VirtualSize", ctypes.c_size_t),
+        ("PageFaultCount", wintypes.ULONG),
+        ("PeakWorkingSetSize", ctypes.c_size_t),
+        ("WorkingSetSize", ctypes.c_size_t),
     ]
 
 
@@ -401,6 +440,12 @@ class TelemetrySampler:
         self._battery_health_str = "Not available"
         self._drives_cache: list[dict[str, Any]] = []
         self._last_drives_ts = 0.0
+        self._proc_cache: dict[int, psutil.Process] = {}
+        self._proc_cpu_prev: dict[int, tuple[int, float]] = {}
+        self._spi_buf: Any = None
+        self._top_procs_cache: dict[str, list[dict[str, Any]]] = {"by_cpu": [], "by_memory": []}
+        self._last_procs_ts = 0.0
+        self._own_pid = os.getpid()
 
         self._latest_snapshot: dict[str, Any] = {}
 
@@ -658,6 +703,129 @@ class TelemetrySampler:
             return f"{base_mhz / 1000.0:.2f} GHz Base clock"
         return "Base clock unavailable"
 
+    def _query_processes_snapshot(self) -> Optional[list[tuple[int, str, int, int]]]:
+        """Read (pid, name, working_set_bytes, cpu_ticks_100ns) in one NtQuerySystemInformation call (~5ms)."""
+        if ctypes.sizeof(ctypes.c_void_p) != 8:
+            return None
+        size = len(self._spi_buf) if self._spi_buf is not None else 262144
+        for _ in range(6):
+            if self._spi_buf is None or len(self._spi_buf) < size:
+                self._spi_buf = (ctypes.c_ubyte * size)()
+            ret = wintypes.ULONG(0)
+            status = ntdll.NtQuerySystemInformation(
+                SystemProcessInformation, self._spi_buf, size, ctypes.byref(ret)
+            )
+            if (status & 0xFFFFFFFF) == STATUS_INFO_LENGTH_MISMATCH:
+                size = min(64 * MIB, max(size * 2, int(ret.value) + 65536))
+                continue
+            if status != 0:
+                return None
+
+            rows: list[tuple[int, str, int, int]] = []
+            base = ctypes.addressof(self._spi_buf)
+            struct_sz = ctypes.sizeof(_SYSTEM_PROCESS_INFORMATION)
+            off = 0
+            while off + struct_sz <= size:
+                spi = _SYSTEM_PROCESS_INFORMATION.from_address(base + off)
+                pid = int(spi.UniqueProcessId or 0)
+                name = (
+                    spi.ImageName.Buffer[: spi.ImageName.Length // 2]
+                    if spi.ImageName.Buffer and spi.ImageName.Length
+                    else ""
+                )
+                rows.append(
+                    (
+                        pid,
+                        name,
+                        int(spi.WorkingSetSize),
+                        int(spi.UserTime + spi.KernelTime),
+                    )
+                )
+                if spi.NextEntryOffset == 0:
+                    break
+                off += spi.NextEntryOffset
+            return rows
+        return None
+
+    def _map_process_display_name(self, pid: int, name: str) -> str:
+        if pid == self._own_pid:
+            return "Laptop Manager"
+        if name.lower() in ("memcompression", "memory compression"):
+            return "Memory Compression"
+        return name
+
+    def _read_top_processes(self, limit: int = 10) -> dict[str, list[dict[str, Any]]]:
+        """Return view-only top processes by CPU% and Memory MB (never terminates processes)."""
+        logical_cpus = max(1, psutil.cpu_count(logical=True) or 1)
+        now_mono = time.monotonic()
+        rows: list[dict[str, Any]] = []
+
+        snapshot = self._query_processes_snapshot()
+        if snapshot is not None:
+            active_pids: set[int] = set()
+            for pid, name, rss_bytes, ticks in snapshot:
+                if pid <= 4 or not name or name.lower() in ("system idle process", "idle"):
+                    continue
+                active_pids.add(pid)
+                prev = self._proc_cpu_prev.get(pid)
+                self._proc_cpu_prev[pid] = (ticks, now_mono)
+                cpu_pct = 0.0
+                if prev is not None:
+                    prev_ticks, prev_mono = prev
+                    dt = now_mono - prev_mono
+                    if dt > 0.05 and ticks >= prev_ticks:
+                        raw_pct = ((ticks - prev_ticks) / (dt * 1e7 * logical_cpus)) * 100.0
+                        cpu_pct = min(100.0, max(0.0, raw_pct))
+                rows.append(
+                    {
+                        "name": self._map_process_display_name(pid, name),
+                        "cpu_pct": round(cpu_pct, 1),
+                        "mem_mb": round(rss_bytes / MIB, 1),
+                    }
+                )
+            for stale_pid in [p for p in self._proc_cpu_prev if p not in active_pids]:
+                self._proc_cpu_prev.pop(stale_pid, None)
+        else:
+            active_pids = set()
+            for proc in psutil.process_iter(["pid", "name", "memory_info"]):
+                pid = proc.pid
+                if pid <= 4:
+                    continue
+                name = proc.info.get("name")
+                if not name or name.lower() in ("system idle process", "idle"):
+                    continue
+                active_pids.add(pid)
+                cached = self._proc_cache.get(pid)
+                if cached is None:
+                    cached = proc
+                    self._proc_cache[pid] = cached
+                    try:
+                        cached.cpu_percent(interval=None)
+                    except (psutil.NoSuchProcess, psutil.AccessDenied):
+                        continue
+                    cpu_pct = 0.0
+                else:
+                    try:
+                        raw_cpu = cached.cpu_percent(interval=None)
+                        cpu_pct = min(100.0, max(0.0, raw_cpu / logical_cpus))
+                    except (psutil.NoSuchProcess, psutil.AccessDenied):
+                        continue
+                mem_info = proc.info.get("memory_info")
+                mem_mb = round((mem_info.rss / MIB) if mem_info else 0.0, 1)
+                rows.append(
+                    {
+                        "name": self._map_process_display_name(pid, name),
+                        "cpu_pct": round(cpu_pct, 1),
+                        "mem_mb": mem_mb,
+                    }
+                )
+            for stale_pid in [p for p in self._proc_cache if p not in active_pids]:
+                self._proc_cache.pop(stale_pid, None)
+
+        by_cpu = sorted(rows, key=lambda r: (r["cpu_pct"], r["mem_mb"]), reverse=True)[:limit]
+        by_mem = sorted(rows, key=lambda r: (r["mem_mb"], r["cpu_pct"]), reverse=True)[:limit]
+        return {"by_cpu": by_cpu, "by_memory": by_mem}
+
     def _sample_once(self) -> None:
         cpu_pct = round(psutil.cpu_percent(interval=None))
         phys_cores = psutil.cpu_count(logical=False) or 0
@@ -684,6 +852,10 @@ class TelemetrySampler:
         if not self._drives_cache or (now_mono - self._last_drives_ts) >= 15.0:
             self._drives_cache = self._read_storage_drives()
             self._last_drives_ts = now_mono
+
+        if (now_mono - self._last_procs_ts) >= 2.0:
+            self._top_procs_cache = self._read_top_processes(limit=10)
+            self._last_procs_ts = now_mono
 
         drives = self._drives_cache
         primary = next((d for d in drives if d["letter"].upper() == "C:"), None) or (
@@ -722,6 +894,7 @@ class TelemetrySampler:
                     "battery_state": bat["state"],
                     "battery_health": self._battery_health_str,
                     "uptime_today_min": uptime_min,
+                    "top_processes": self._top_procs_cache,
                     "primary_drive": {
                         "letter": primary["letter"],
                         "free_gb": round(primary["free_gb"]),

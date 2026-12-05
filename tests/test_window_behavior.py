@@ -1,0 +1,226 @@
+"""Tests for Stage 5 window maximise/restore, taskbar exclusion, DPI scaling, and theme invariants."""
+
+from __future__ import annotations
+
+from pathlib import Path
+import unittest
+from unittest.mock import MagicMock, patch
+
+from backend.config import DEFAULT_HEIGHT, DEFAULT_WIDTH, MIN_HEIGHT, MIN_WIDTH
+from backend.telemetry import TelemetrySampler
+from backend.usage_tracker import UsageTracker
+from backend.win32_helpers import (
+    SWP_NOACTIVATE,
+    SWP_NOZORDER,
+    SWP_NOSIZE,
+    cancel_native_drag,
+    clamp_window_position,
+    start_native_drag,
+)
+from main import AppRuntime
+
+
+class WindowAndThemeTests(unittest.TestCase):
+    def test_default_compact_and_min_sizes(self) -> None:
+        self.assertEqual((DEFAULT_WIDTH, DEFAULT_HEIGHT), (780, 540))
+        self.assertLessEqual(MIN_WIDTH, 500)  # Allows resizing into narrow 1-column view
+        self.assertLessEqual(MIN_HEIGHT, 500)
+
+    def test_maximize_uses_work_area_and_restore_returns_previous_bounds(self) -> None:
+        telemetry = TelemetrySampler(10)
+        usage = UsageTracker(db_path=Path("data/test_win_tmp.db"), seed_boot_uptime=False)
+        guard = MagicMock()
+        try:
+            rt = AppRuntime(False, guard, telemetry, usage)
+            rt.hwnd = 12345
+            rt.window = MagicMock()
+
+            # Simulate 1920x1080 monitor with 48px taskbar -> rcWork = (0, 0, 1920, 1032) at 125% (scale=1.25)
+            saved_calls: list[tuple[int, int, int, int]] = []
+
+            def fake_set_bounds(_hwnd: int, x: int, y: int, w: int, h: int) -> None:
+                saved_calls.append((x, y, w, h))
+
+            with (
+                patch("main.get_window_bounds_logical", return_value=(120, 80, 780, 540)),
+                patch("main.get_monitor_work_area_physical", return_value=(0, 0, 1920, 1032)),
+                patch("main.get_hwnd_scale", return_value=1.25),
+                patch("main.set_window_bounds_physical", side_effect=fake_set_bounds),
+                patch("main.clamp_window_position", side_effect=lambda x, y, w, h: (x, y)),
+                patch("main.save_settings"),
+            ):
+                # Maximise: must fill rcWork (excluding 48px taskbar), NOT full 1080 height
+                is_max = rt.toggle_maximize()
+                self.assertTrue(is_max)
+                self.assertEqual(saved_calls[-1], (0, 0, 1920, 1032))
+
+                # Restore: must return to previous compact size & position scaled by 1.25
+                is_max_after = rt.toggle_maximize()
+                self.assertFalse(is_max_after)
+                self.assertEqual(
+                    saved_calls[-1],
+                    (int(round(120 * 1.25)), int(round(80 * 1.25)), int(round(780 * 1.25)), int(round(540 * 1.25))),
+                )
+        finally:
+            telemetry.stop()
+            usage.stop()
+            for ext in ("", "-wal", "-shm"):
+                p = Path("data/test_win_tmp.db" + ext)
+                if p.exists():
+                    p.unlink()
+
+    def test_clamp_position_respects_100_125_150_scaling(self) -> None:
+        import ctypes
+
+        def fake_get_monitor_info(_hmon: int, info_ptr: object) -> int:
+            info = ctypes.cast(info_ptr, ctypes.POINTER(type(ctypes.c_int())))
+            # Access real MONITORINFO via byref's _obj
+            obj = info_ptr._obj  # type: ignore[attr-defined]
+            obj.rcWork.left = 0
+            obj.rcWork.top = 0
+            obj.rcWork.right = 1920
+            obj.rcWork.bottom = 1032
+            return 1
+
+        for scale in (1.0, 1.25, 1.5):
+            dpi = int(96 * scale)
+            with (
+                patch("backend.win32_helpers.user32.GetDpiForSystem", return_value=dpi),
+                patch("backend.win32_helpers.user32.MonitorFromPoint", return_value=1),
+                patch("backend.win32_helpers.user32.GetMonitorInfoW", side_effect=fake_get_monitor_info),
+                patch("backend.win32_helpers.shcore.GetDpiForMonitor", return_value=1),
+            ):
+                x, y = clamp_window_position(5000, 5000, 780, 540)
+                expected_max_x = int(1920 / scale) - 780
+                expected_max_y = int(1032 / scale) - 540
+                self.assertEqual((x, y), (expected_max_x, expected_max_y))
+
+    def test_black_metal_red_css_variables_and_no_asus_tuf_rog_branding_in_ui(self) -> None:
+        css = Path("ui/styles.css").read_text(encoding="utf-8")
+        html = Path("ui/index.html").read_text(encoding="utf-8")
+
+        self.assertIn("--bg-app: #0B0B0D;", css)
+        self.assertIn("--bg-card: #16171A;", css)
+        self.assertIn("--bg-raised: #1F2024;", css)
+        self.assertIn("--border-color: #2C2E33;", css)
+        self.assertIn("--accent: #E5233D;", css)
+        self.assertIn("--graph-line: #FF3B52;", css)
+        self.assertIn("--text-primary: #F3F3F4;", css)
+        self.assertIn("--text-secondary: #A6A8AD;", css)
+        self.assertIn("--radius-card: 12px;", css)
+
+        for brand in ("Armoury", "ROG", "ASUS", "TUF"):
+            self.assertNotIn(brand, html)
+
+    def test_top_processes_is_view_only_and_maps_names_up_to_10(self) -> None:
+        import os
+        from types import SimpleNamespace
+
+        telemetry = TelemetrySampler(10)
+        try:
+            snap = telemetry.get_snapshot()
+            procs = snap["overview"]["top_processes"]
+            self.assertIn("by_cpu", procs)
+            self.assertIn("by_memory", procs)
+            self.assertLessEqual(len(procs["by_cpu"]), 10)
+            self.assertLessEqual(len(procs["by_memory"]), 10)
+            src = Path("backend/telemetry.py").read_text(encoding="utf-8")
+            self.assertNotIn(".kill(", src)
+            self.assertNotIn(".terminate(", src)
+
+            own_proc = MagicMock()
+            own_proc.pid = os.getpid()
+            own_proc.info = {"pid": os.getpid(), "name": "python.exe", "memory_info": SimpleNamespace(rss=50 * 1024 * 1024)}
+            own_proc.cpu_percent.return_value = 4.0
+
+            other_proc = MagicMock()
+            other_proc.pid = os.getpid() + 5000
+            other_proc.info = {"pid": os.getpid() + 5000, "name": "python.exe", "memory_info": SimpleNamespace(rss=20 * 1024 * 1024)}
+            other_proc.cpu_percent.return_value = 2.0
+
+            memcomp_proc = MagicMock()
+            memcomp_proc.pid = os.getpid() + 5001
+            memcomp_proc.info = {"pid": os.getpid() + 5001, "name": "MemCompression", "memory_info": SimpleNamespace(rss=120 * 1024 * 1024)}
+            memcomp_proc.cpu_percent.return_value = 1.0
+
+            with patch(
+                "backend.telemetry.TelemetrySampler._query_processes_snapshot",
+                return_value=None,
+            ), patch("backend.telemetry.psutil.process_iter", return_value=[own_proc, other_proc, memcomp_proc]):
+                telemetry._proc_cache.clear()
+                telemetry._read_top_processes(limit=10)
+                res = telemetry._read_top_processes(limit=10)
+                names = [p["name"] for p in res["by_memory"]]
+                self.assertIn("Laptop Manager", names)
+                self.assertIn("python.exe", names)
+                self.assertIn("Memory Compression", names)
+
+            # Fast Win32 NtQuerySystemInformation path checks exact mapping and CPU delta
+            sample_rows = [
+                (os.getpid(), "python.exe", 50 * 1024 * 1024, 1_000_000),
+                (os.getpid() + 5000, "python.exe", 20 * 1024 * 1024, 500_000),
+                (os.getpid() + 5001, "MemCompression", 120 * 1024 * 1024, 2_000_000),
+            ]
+            with patch("backend.telemetry.TelemetrySampler._query_processes_snapshot", return_value=sample_rows):
+                telemetry._proc_cpu_prev.clear()
+                res_nt = telemetry._read_top_processes(limit=10)
+                nt_names = [p["name"] for p in res_nt["by_memory"]]
+                self.assertIn("Laptop Manager", nt_names)
+                self.assertIn("python.exe", nt_names)
+                self.assertIn("Memory Compression", nt_names)
+        finally:
+            telemetry.stop()
+
+    def test_native_drag_exits_immediately_when_button_not_pressed(self) -> None:
+        on_end = MagicMock()
+        with (
+            patch("backend.win32_helpers.user32.IsWindow", return_value=1),
+            patch("backend.win32_helpers.user32.GetSystemMetrics", return_value=0),
+            patch("backend.win32_helpers.user32.GetAsyncKeyState", return_value=0),
+            patch("backend.win32_helpers.user32.SetWindowPos") as mock_swp,
+        ):
+            t = start_native_drag(12345, on_drag_end=on_end)
+            self.assertIsNone(t)
+            mock_swp.assert_not_called()
+            on_end.assert_not_called()
+
+    def test_native_drag_tracks_live_cursor_and_saves_once(self) -> None:
+        cursor_seq = iter([(100, 100), (185, 60), (185, 60), (185, 60)])
+        key_seq = iter([0x8000, 0x8000, 0x8000, 0])
+        moves: list[tuple[int, int, int]] = []
+        on_end = MagicMock()
+
+        def fake_get_cursor(pt_ptr: object) -> int:
+            pt = pt_ptr._obj  # type: ignore[attr-defined]
+            x, y = next(cursor_seq, (185, 60))
+            pt.x, pt.y = x, y
+            return 1
+
+        def fake_swp(hwnd: int, _after: int, x: int, y: int, _cx: int, _cy: int, flags: int) -> int:
+            moves.append((x, y, flags))
+            return 1
+
+        def fake_metrics(idx: int) -> int:
+            return 0  # SM_SWAPBUTTON=0, SM_YVIRTUALSCREEN=0
+
+        with (
+            patch("backend.win32_helpers.user32.IsWindow", return_value=1),
+            patch("backend.win32_helpers.user32.GetSystemMetrics", side_effect=fake_metrics),
+            patch("backend.win32_helpers.user32.GetAsyncKeyState", side_effect=lambda _vk: next(key_seq, 0)),
+            patch("backend.win32_helpers.user32.GetCursorPos", side_effect=fake_get_cursor),
+            patch("backend.win32_helpers.get_window_rect", return_value=(200, 150, 980, 690)),
+            patch("backend.win32_helpers.user32.SetWindowPos", side_effect=fake_swp),
+            patch("backend.win32_helpers.dwmapi.DwmFlush", return_value=0),
+        ):
+            t = start_native_drag(12345, on_drag_end=on_end)
+            self.assertIsNotNone(t)
+            assert t is not None
+            t.join(timeout=2.0)
+            self.assertFalse(t.is_alive())
+            self.assertEqual(moves[0], (285, 110, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE))
+            on_end.assert_called_once()
+        cancel_native_drag()
+
+
+if __name__ == "__main__":
+    unittest.main()

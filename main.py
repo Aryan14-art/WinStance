@@ -1,9 +1,10 @@
-"""Entry point for ASUS TUF Laptop Manager."""
+"""Entry point for Laptop Manager."""
 
 from __future__ import annotations
 
 import argparse
 import threading
+import time
 from typing import Optional
 
 from PIL import Image
@@ -27,14 +28,23 @@ from backend.usage_tracker import UsageTracker
 from backend.win32_helpers import (
     SingleInstanceGuard,
     apply_windows11_style,
+    begin_invoke_ui,
+    cancel_native_drag,
     clamp_window_position,
+    enable_frameless_resize,
     find_app_hwnd,
     focus_hwnd,
+    get_hwnd_scale,
+    get_monitor_work_area_physical,
+    get_window_bounds_logical,
+    set_window_bounds_physical,
+    start_native_drag,
+    start_native_resize,
 )
 
 
 class AppRuntime:
-    """Coordinates window lifecycle, position persistence, tray icon, and single-instance wakeups."""
+    """Coordinates window lifecycle, position/size persistence, maximise/restore, and tray."""
 
     def __init__(
         self,
@@ -51,6 +61,9 @@ class AppRuntime:
         self.hwnd: Optional[int] = None
         self.tray: Optional[pystray.Icon] = None
         self.quitting = False
+        self.is_maximized = False
+        self._restore_bounds: Optional[tuple[int, int, int, int]] = None
+        self._programmatic_move_until = 0.0
         self._stop_event = threading.Event()
         self._save_timer: Optional[threading.Timer] = None
         self._save_lock = threading.Lock()
@@ -60,22 +73,35 @@ class AppRuntime:
             self.hwnd = find_app_hwnd(APP_TITLE)
         return self.hwnd
 
-    def persist_window_bounds(self) -> None:
-        """Save current window position and dimensions after a short debounce."""
-        if not self.window or self.quitting:
-            return
+    def _current_logical_bounds(self) -> Optional[tuple[int, int, int, int]]:
+        hwnd = self._ensure_hwnd()
+        bounds = get_window_bounds_logical(hwnd)
+        if bounds:
+            return bounds
+        if not self.window:
+            return None
         try:
-            x = int(self.window.x)
-            y = int(self.window.y)
-            w = max(MIN_WIDTH, int(self.window.width))
-            h = max(MIN_HEIGHT, int(self.window.height))
+            return (
+                int(self.window.x),
+                int(self.window.y),
+                max(MIN_WIDTH, int(self.window.width)),
+                max(MIN_HEIGHT, int(self.window.height)),
+            )
         except Exception:
-            return
+            return None
 
-        # Ignore off-screen minimized coordinates
+    def persist_window_bounds(self) -> None:
+        """Save current non-maximised window position and size."""
+        if not self.window or self.quitting or self.is_maximized:
+            return
+        bounds = self._current_logical_bounds()
+        if not bounds:
+            return
+        x, y, w, h = bounds
         if x <= -30000 or y <= -30000:
             return
-
+        w = max(MIN_WIDTH, w)
+        h = max(MIN_HEIGHT, h)
         x, y = clamp_window_position(x, y, w, h)
         save_settings(
             {
@@ -88,6 +114,11 @@ class AppRuntime:
 
     def schedule_bounds_save(self, *_args: object) -> None:
         """Debounce move/resize events before writing settings.json."""
+        if self.is_maximized and time.monotonic() > self._programmatic_move_until:
+            # User manually dragged or resized out of maximised bounds
+            self.is_maximized = False
+        if self.is_maximized:
+            return
         with self._save_lock:
             if self._save_timer is not None:
                 self._save_timer.cancel()
@@ -98,6 +129,73 @@ class AppRuntime:
     def minimize_window(self) -> None:
         if self.window:
             self.window.minimize()
+
+    def start_drag(self) -> None:
+        if self.is_maximized or not self.window:
+            return
+        hwnd = self._ensure_hwnd()
+        if hwnd:
+            start_native_drag(hwnd, window_uid=self.window.uid, on_drag_end=self.on_exit_size_move)
+
+    def start_resize(self, hit_test_code: int) -> None:
+        if self.is_maximized or not self.window:
+            return
+        hwnd = self._ensure_hwnd()
+        if hwnd:
+            begin_invoke_ui(self.window.uid, lambda: start_native_resize(hwnd, hit_test_code))
+
+    def toggle_maximize(self) -> bool:
+        """Maximise to monitor work area (never covering taskbar) or restore previous size/position."""
+        cancel_native_drag()
+        hwnd = self._ensure_hwnd()
+        if not hwnd:
+            return self.is_maximized
+
+        if not self.is_maximized:
+            bounds = self._current_logical_bounds()
+            if bounds:
+                x, y, w, h = bounds
+                w = max(MIN_WIDTH, w)
+                h = max(MIN_HEIGHT, h)
+                x, y = clamp_window_position(x, y, w, h)
+                self._restore_bounds = (x, y, w, h)
+                save_settings(
+                    {
+                        "window_x": x,
+                        "window_y": y,
+                        "window_width": w,
+                        "window_height": h,
+                    }
+                )
+            work = get_monitor_work_area_physical(hwnd)
+            if work:
+                self.is_maximized = True
+                self._programmatic_move_until = time.monotonic() + 0.45
+                set_window_bounds_physical(hwnd, work[0], work[1], work[2], work[3])
+            return self.is_maximized
+
+        self.is_maximized = False
+        self._programmatic_move_until = time.monotonic() + 0.45
+        if self._restore_bounds:
+            rx, ry, rw, rh = self._restore_bounds
+        else:
+            s = load_settings()
+            rw = max(MIN_WIDTH, int(s.get("window_width") or DEFAULT_WIDTH))
+            rh = max(MIN_HEIGHT, int(s.get("window_height") or DEFAULT_HEIGHT))
+            rx = int(s.get("window_x") or 80)
+            ry = int(s.get("window_y") or 60)
+
+        rx, ry = clamp_window_position(rx, ry, rw, rh)
+        scale = get_hwnd_scale(hwnd)
+        set_window_bounds_physical(
+            hwnd,
+            int(round(rx * scale)),
+            int(round(ry * scale)),
+            int(round(rw * scale)),
+            int(round(rh * scale)),
+        )
+        self.persist_window_bounds()
+        return self.is_maximized
 
     def hide_to_tray(self) -> None:
         self.persist_window_bounds()
@@ -115,6 +213,7 @@ class AppRuntime:
 
     def quit_app(self) -> None:
         """Persist state, stop background tray/watchers, and close the window."""
+        cancel_native_drag()
         self.persist_window_bounds()
         self.quitting = True
         self._stop_event.set()
@@ -138,10 +237,33 @@ class AppRuntime:
         self.hide_to_tray()
         return False
 
+    def on_exit_size_move(self) -> None:
+        """Persist non-maximised bounds once after a drag or resize completes."""
+        if self.is_maximized:
+            return
+        t = threading.Thread(target=self.persist_window_bounds, daemon=True)
+        t.start()
+
     def on_shown(self) -> None:
-        """Apply Windows 11 DWM rounded corners and dark glass styling once visible."""
+        """Apply Windows 11 DWM style and native edge/corner resize subclass on the UI thread."""
         hwnd = self._ensure_hwnd()
-        apply_windows11_style(hwnd)
+        if not hwnd:
+            return
+        if self.window:
+            begin_invoke_ui(
+                self.window.uid,
+                lambda: (
+                    enable_frameless_resize(
+                        hwnd, MIN_WIDTH, MIN_HEIGHT, on_exit_size_move=self.on_exit_size_move
+                    ),
+                    apply_windows11_style(hwnd),
+                ),
+            )
+        else:
+            enable_frameless_resize(
+                hwnd, MIN_WIDTH, MIN_HEIGHT, on_exit_size_move=self.on_exit_size_move
+            )
+            apply_windows11_style(hwnd)
 
     def _start_tray(self) -> None:
         icon_path = get_resource_dir() / "assets" / "app.ico"
@@ -150,7 +272,7 @@ class AppRuntime:
             pystray.MenuItem("Open", lambda _icon, _item: self.show_window(), default=True),
             pystray.MenuItem("Quit", lambda _icon, _item: self.quit_app()),
         )
-        self.tray = pystray.Icon("tuf_laptop_manager", tray_image, APP_TITLE, menu)
+        self.tray = pystray.Icon("laptop_manager", tray_image, APP_TITLE, menu)
         self.tray.run()
 
     def _watch_show_signals(self) -> None:
@@ -173,7 +295,7 @@ class AppRuntime:
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="ASUS TUF Laptop Manager")
+    parser = argparse.ArgumentParser(description="Laptop Manager")
     parser.add_argument(
         "--minimized",
         action="store_true",
@@ -226,6 +348,10 @@ def main() -> None:
         telemetry=telemetry,
         usage_tracker=usage_tracker,
         on_minimize=runtime.minimize_window,
+        on_toggle_maximize=runtime.toggle_maximize,
+        on_is_maximized=lambda: runtime.is_maximized,
+        on_start_drag=runtime.start_drag,
+        on_start_resize=runtime.start_resize,
         on_hide_to_tray=runtime.hide_to_tray,
         sandbox_cleaner=sandbox_cleaner,
     )
@@ -248,13 +374,11 @@ def main() -> None:
         easy_drag=False,
         shadow=True,
         on_top=False,
-        background_color="#0B1018",
+        background_color="#0B0B0D",
     )
     runtime.window = window
     window.events.closing += runtime.on_closing
     window.events.shown += runtime.on_shown
-    window.events.moved += runtime.schedule_bounds_save
-    window.events.resized += runtime.schedule_bounds_save
 
     try:
         webview.start(func=runtime.on_webview_ready, icon=icon_path, debug=False)

@@ -33,12 +33,20 @@ class LaptopManagerAPI:
         usage_tracker: UsageTracker,
         on_minimize: Callable[[], None],
         on_hide_to_tray: Callable[[], None],
+        on_toggle_maximize: Optional[Callable[[], bool]] = None,
+        on_is_maximized: Optional[Callable[[], bool]] = None,
+        on_start_drag: Optional[Callable[[], None]] = None,
+        on_start_resize: Optional[Callable[[int], None]] = None,
         sandbox_cleaner: Optional[SandboxCleanerBackend] = None,
     ) -> None:
         self._telemetry = telemetry
         self._usage = usage_tracker
         self._on_minimize = on_minimize
         self._on_hide_to_tray = on_hide_to_tray
+        self._on_toggle_maximize = on_toggle_maximize or (lambda: False)
+        self._on_is_maximized = on_is_maximized or (lambda: False)
+        self._on_start_drag = on_start_drag or (lambda: None)
+        self._on_start_resize = on_start_resize or (lambda _ht: None)
         self._sandbox_cleaner = sandbox_cleaner
         self._last_cleaner_full: Optional[dict[str, Any]] = None
 
@@ -276,6 +284,22 @@ class LaptopManagerAPI:
     def minimize_window(self) -> None:
         """Minimize the main application window."""
         self._on_minimize()
+
+    def toggle_maximize(self) -> dict[str, bool]:
+        """Toggle between compact/restored bounds and taskbar-safe maximised bounds."""
+        return {"maximized": self._on_toggle_maximize()}
+
+    def get_window_state(self) -> dict[str, bool]:
+        """Return whether the window is currently maximised."""
+        return {"maximized": self._on_is_maximized()}
+
+    def start_drag(self) -> None:
+        """Start native Win32 titlebar drag."""
+        self._on_start_drag()
+
+    def start_resize(self, hit_test_code: int) -> None:
+        """Start native Win32 edge/corner resizing for the given HT* code (10..17)."""
+        self._on_start_resize(int(hit_test_code))
 
     def close_to_tray(self) -> None:
         """Hide the main window to the system tray without stopping background tracking."""

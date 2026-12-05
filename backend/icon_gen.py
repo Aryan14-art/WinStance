@@ -1,4 +1,4 @@
-"""Generate the multi-resolution Windows .ico asset for tray, window, and Stage 6 exe."""
+"""Generate the multi-resolution Black Metal Red Windows .ico asset."""
 
 from __future__ import annotations
 
@@ -7,31 +7,28 @@ from PIL import Image, ImageDraw
 
 
 def create_app_icon(output_path: Path) -> Path:
-    """Create a dark glassmorphic cyan pulse icon and save as .ico."""
+    """Create a Black Metal Red pulse icon (#0B0B0D / #16171A / #E5233D) and save as .ico."""
     output_path.parent.mkdir(parents=True, exist_ok=True)
     size = 256
     img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
     draw = ImageDraw.Draw(img)
 
-    # Rounded dark glass background
     pad = 14
     draw.rounded_rectangle(
         [pad, pad, size - pad, size - pad],
-        radius=52,
-        fill=(14, 21, 32, 255),
-        outline=(96, 205, 255, 190),
+        radius=48,
+        fill=(11, 11, 13, 255),
+        outline=(229, 35, 61, 225),
         width=8,
     )
-
-    # Inner subtle bezel
     draw.rounded_rectangle(
         [pad + 14, pad + 14, size - pad - 14, size - pad - 14],
-        radius=38,
-        outline=(255, 255, 255, 34),
+        radius=36,
+        fill=(22, 23, 26, 255),
+        outline=(44, 46, 51, 255),
         width=3,
     )
 
-    # Telemetry pulse waveform in Windows 11 Cyan (#60CDFF)
     points = [
         (48, 138),
         (82, 138),
@@ -42,10 +39,8 @@ def create_app_icon(output_path: Path) -> Path:
         (186, 138),
         (208, 138),
     ]
-    draw.line(points, fill=(96, 205, 255, 255), width=16, joint="curve")
-
-    # Small status dot
-    draw.ellipse([186, 62, 206, 82], fill=(96, 205, 255, 255))
+    draw.line(points, fill=(255, 59, 82, 255), width=16, joint="curve")
+    draw.ellipse([186, 62, 206, 82], fill=(229, 35, 61, 255))
 
     img.save(
         output_path,

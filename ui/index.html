@@ -3,33 +3,37 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>TUF Laptop Manager</title>
+  <title>Laptop Manager</title>
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
-  <div class="app-shell">
-    <!-- Custom Draggable Windows 11 Titlebar -->
+  <div class="app-shell" id="app-shell">
+    <!-- Brushed-Metal Header -->
     <header class="titlebar">
-      <div class="titlebar-left pywebview-drag-region">
+      <div class="titlebar-left" id="titlebar-drag">
         <div class="app-glyph" aria-hidden="true">
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none">
-            <path d="M3 13h4l2.2-5.5 3.1 10L15 5.5l2.3 8.5 1.7-1h2" stroke="#60CDFF" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
+            <path d="M3 13h4l2.2-5.5 3.1 10L15 5.5l2.3 8.5 1.7-1h2" stroke="#E5233D" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
           </svg>
         </div>
-        <span class="app-title">TUF Laptop Manager</span>
+        <span class="app-title">Laptop Manager</span>
         <span class="stage-pill" id="stage-badge">Stage 5 · Cleaner</span>
       </div>
       <div class="window-controls">
-        <button id="btn-minimize" class="win-btn" type="button" title="Minimise">
+        <button id="btn-minimize" class="win-btn" type="button" title="Minimise" aria-label="Minimise">
           <svg width="10" height="10" viewBox="0 0 10 10"><path d="M1 5h8" stroke="currentColor" stroke-width="1.2"/></svg>
         </button>
-        <button id="btn-close" class="win-btn win-close" type="button" title="Close to system tray">
+        <button id="btn-maximize" class="win-btn" type="button" title="Maximise" aria-label="Maximise">
+          <svg id="icon-maximize" width="10" height="10" viewBox="0 0 10 10" fill="none"><rect x="1.5" y="1.5" width="7" height="7" rx="0.8" stroke="currentColor" stroke-width="1.2"/></svg>
+          <svg id="icon-restore" class="hidden" width="10" height="10" viewBox="0 0 10 10" fill="none"><path d="M3 3V1.5h5.5V7H7M1.5 3H7v5.5H1.5V3z" stroke="currentColor" stroke-width="1.1"/></svg>
+        </button>
+        <button id="btn-close" class="win-btn win-close" type="button" title="Close to system tray" aria-label="Close to system tray">
           <svg width="10" height="10" viewBox="0 0 10 10"><path d="M1.5 1.5l7 7M8.5 1.5l-7 7" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/></svg>
         </button>
       </div>
     </header>
 
-    <!-- Tab Navigation -->
+    <!-- Pill-Shaped Top Tabs -->
     <nav class="tab-bar" role="tablist" aria-label="Sections">
       <button class="tab-btn active" data-tab="overview" role="tab" aria-selected="true">Overview</button>
       <button class="tab-btn" data-tab="performance" role="tab" aria-selected="false">Performance</button>
@@ -42,7 +46,7 @@
     <main class="content-area">
       <!-- OVERVIEW TAB -->
       <section id="tab-overview" class="tab-panel active">
-        <div class="glass-card device-banner">
+        <div class="card device-banner">
           <div class="min-w-0">
             <div class="device-name" id="dev-model">Detecting device...</div>
             <div class="device-specs" id="dev-specs">Loading hardware telemetry...</div>
@@ -54,71 +58,91 @@
           </label>
         </div>
 
-        <div class="grid-2">
-          <div class="glass-card kpi-card">
-            <div class="kpi-top-row">
+        <div class="overview-kpi-grid">
+          <div class="card kpi-card kpi-ring-card">
+            <div class="ring-wrap">
+              <svg class="ring-svg" viewBox="0 0 68 68" aria-hidden="true">
+                <circle class="ring-track" cx="34" cy="34" r="27" />
+                <circle class="ring-arc" id="ring-cpu" cx="34" cy="34" r="27" />
+              </svg>
+            </div>
+            <div class="kpi-body">
               <span class="kpi-title">CPU</span>
+              <div class="kpi-value-lg" id="ov-cpu-pct">--%</div>
               <span class="kpi-sub" id="ov-cpu-temp">Temp: Not available</span>
             </div>
-            <div class="kpi-value" id="ov-cpu-pct">--%</div>
-            <div class="progress-bar"><div class="progress-fill" id="ov-cpu-bar" style="width: 0%"></div></div>
           </div>
 
-          <div class="glass-card kpi-card">
-            <div class="kpi-top-row">
+          <div class="card kpi-card kpi-ring-card">
+            <div class="ring-wrap">
+              <svg class="ring-svg" viewBox="0 0 68 68" aria-hidden="true">
+                <circle class="ring-track" cx="34" cy="34" r="27" />
+                <circle class="ring-arc" id="ring-ram" cx="34" cy="34" r="27" />
+              </svg>
+            </div>
+            <div class="kpi-body">
               <span class="kpi-title">Memory</span>
+              <div class="kpi-value-lg" id="ov-ram-pct">--%</div>
               <span class="kpi-sub" id="ov-ram-sub">-- / -- GB</span>
             </div>
-            <div class="kpi-value" id="ov-ram-pct">--%</div>
-            <div class="progress-bar"><div class="progress-fill" id="ov-ram-bar" style="width: 0%"></div></div>
           </div>
 
-          <div class="glass-card kpi-card">
-            <div class="kpi-top-row">
+          <div class="card kpi-card kpi-ring-card">
+            <div class="ring-wrap">
+              <svg class="ring-svg" viewBox="0 0 68 68" aria-hidden="true">
+                <circle class="ring-track" cx="34" cy="34" r="27" />
+                <circle class="ring-arc" id="ring-gpu" cx="34" cy="34" r="27" />
+              </svg>
+            </div>
+            <div class="kpi-body">
               <span class="kpi-title" id="ov-gpu-title">GPU</span>
+              <div class="kpi-value-lg" id="ov-gpu-pct">--%</div>
               <span class="kpi-sub" id="ov-gpu-temp">Temp: Not available</span>
             </div>
-            <div class="kpi-value" id="ov-gpu-pct">--%</div>
-            <div class="progress-bar"><div class="progress-fill" id="ov-gpu-bar" style="width: 0%"></div></div>
           </div>
 
-          <div class="glass-card kpi-card">
-            <div class="kpi-top-row">
+          <div class="card kpi-card kpi-ring-card">
+            <div class="ring-wrap">
+              <svg class="ring-svg" viewBox="0 0 68 68" aria-hidden="true">
+                <circle class="ring-track" cx="34" cy="34" r="27" />
+                <circle class="ring-arc" id="ring-disk" cx="34" cy="34" r="27" />
+              </svg>
+            </div>
+            <div class="kpi-body">
               <span class="kpi-title">Disk Active Time</span>
+              <div class="kpi-value-lg" id="ov-disk-pct">--%</div>
               <span class="kpi-sub" id="ov-disk-sub">Disk activity</span>
             </div>
-            <div class="kpi-value" id="ov-disk-pct">--%</div>
-            <div class="progress-bar"><div class="progress-fill" id="ov-disk-bar" style="width: 0%"></div></div>
           </div>
         </div>
 
-        <div class="grid-2">
-          <div class="glass-card info-card">
+        <div class="overview-info-grid">
+          <div class="card info-card">
             <div class="card-label">Battery</div>
-            <div class="info-primary" id="ov-battery-pct">--%</div>
+            <div class="info-primary-lg" id="ov-battery-pct">--%</div>
             <div class="info-secondary" id="ov-battery-state">--</div>
             <div class="info-meta" id="ov-battery-health">Health: Not available</div>
           </div>
 
-          <div class="glass-card info-card">
+          <div class="card info-card">
             <div class="card-label">Active Screen Time</div>
-            <div class="info-primary" id="ov-screen-time">--</div>
+            <div class="info-primary-lg" id="ov-screen-time">--</div>
             <div class="info-secondary" id="ov-uptime">Windows uptime: --</div>
             <div class="info-meta">Excludes idle (&ge;5m), locked &amp; sleep</div>
           </div>
-        </div>
 
-        <div class="grid-2">
-          <div class="glass-card info-card">
+          <div class="card info-card overview-drive-card">
             <div class="card-label" id="ov-drive-label">Primary Drive (C:)</div>
-            <div class="info-primary" id="ov-drive-free">-- GB free</div>
+            <div class="info-primary-lg" id="ov-drive-free">-- GB free</div>
             <div class="info-secondary" id="ov-drive-used">-- GB used of -- GB</div>
             <div class="progress-bar drive-bar-mt">
               <div class="progress-fill" id="ov-drive-bar" style="width: 0%"></div>
             </div>
           </div>
+        </div>
 
-          <div class="glass-card ov-chart-card">
+        <div class="overview-bottom-grid">
+          <div class="card ov-chart-card">
             <div class="ov-chart-head">
               <div class="ov-chart-title-wrap">
                 <span class="card-label">CPU &amp; Memory</span>
@@ -135,13 +159,30 @@
                 </span>
               </div>
             </div>
-            <div class="chart-with-axis">
+            <div class="chart-with-axis chart-grow">
               <div class="y-axis">
-                <span>100%</span>
-                <span>50%</span>
-                <span>0%</span>
+                <span class="y-top">100%</span>
+                <span class="y-mid">50%</span>
+                <span class="y-bot">0%</span>
               </div>
-              <svg class="sparkline sparkline-ov" id="chart-overview-dual" viewBox="0 0 360 72" preserveAspectRatio="none"></svg>
+              <svg class="sparkline sparkline-ov" id="chart-overview-dual" viewBox="0 0 360 100" preserveAspectRatio="none"></svg>
+            </div>
+          </div>
+
+          <div class="card procs-card">
+            <div class="procs-head">
+              <span class="card-label">Top Processes</span>
+              <span class="muted small">View only</span>
+            </div>
+            <div class="procs-split">
+              <div class="procs-col">
+                <div class="procs-subhead">By CPU</div>
+                <div id="ov-procs-cpu" class="procs-list"></div>
+              </div>
+              <div class="procs-col">
+                <div class="procs-subhead">By Memory</div>
+                <div id="ov-procs-mem" class="procs-list"></div>
+              </div>
             </div>
           </div>
         </div>
@@ -149,18 +190,18 @@
 
       <!-- PERFORMANCE TAB -->
       <section id="tab-performance" class="tab-panel">
-        <div class="grid-2">
-          <div class="glass-card chart-card">
+        <div class="perf-grid">
+          <div class="card chart-card">
             <div class="chart-header">
               <div class="min-w-0">
                 <div class="card-label" id="perf-cpu-label">CPU</div>
-                <div class="chart-stat"><span id="perf-cpu-val">--%</span> <span class="muted" id="perf-cpu-meta">--</span></div>
+                <div class="chart-stat"><span class="stat-lg" id="perf-cpu-val">--%</span> <span class="muted" id="perf-cpu-meta">--</span></div>
               </div>
               <span class="badge-muted" id="perf-cpu-temp">Temp: Not available</span>
             </div>
-            <div class="chart-with-axis">
-              <div class="y-axis"><span>100%</span><span>50%</span><span>0%</span></div>
-              <svg class="sparkline" id="chart-cpu" viewBox="0 0 300 76" preserveAspectRatio="none"></svg>
+            <div class="chart-with-axis chart-grow">
+              <div class="y-axis"><span class="y-top">100%</span><span class="y-mid">50%</span><span class="y-bot">0%</span></div>
+              <svg class="sparkline" id="chart-cpu" viewBox="0 0 300 100" preserveAspectRatio="none"></svg>
             </div>
             <div class="chart-foot">
               <span class="muted small">0–100% scale</span>
@@ -168,17 +209,17 @@
             </div>
           </div>
 
-          <div class="glass-card chart-card">
+          <div class="card chart-card">
             <div class="chart-header">
               <div class="min-w-0">
                 <div class="card-label" id="perf-ram-label">Memory</div>
-                <div class="chart-stat"><span id="perf-ram-val">--%</span> <span class="muted" id="perf-ram-meta">-- / -- GB</span></div>
+                <div class="chart-stat"><span class="stat-lg" id="perf-ram-val">--%</span> <span class="muted" id="perf-ram-meta">-- / -- GB</span></div>
               </div>
               <span class="badge-accent">In Use</span>
             </div>
-            <div class="chart-with-axis">
-              <div class="y-axis"><span>100%</span><span>50%</span><span>0%</span></div>
-              <svg class="sparkline" id="chart-ram" viewBox="0 0 300 76" preserveAspectRatio="none"></svg>
+            <div class="chart-with-axis chart-grow">
+              <div class="y-axis"><span class="y-top">100%</span><span class="y-mid">50%</span><span class="y-bot">0%</span></div>
+              <svg class="sparkline" id="chart-ram" viewBox="0 0 300 100" preserveAspectRatio="none"></svg>
             </div>
             <div class="chart-foot">
               <span class="muted small">0–100% scale</span>
@@ -186,17 +227,17 @@
             </div>
           </div>
 
-          <div class="glass-card chart-card">
+          <div class="card chart-card">
             <div class="chart-header">
               <div class="min-w-0">
                 <div class="card-label" id="perf-gpu-label">GPU</div>
-                <div class="chart-stat"><span id="perf-gpu-val">--%</span> <span class="muted" id="perf-gpu-meta">--</span></div>
+                <div class="chart-stat"><span class="stat-lg" id="perf-gpu-val">--%</span> <span class="muted" id="perf-gpu-meta">--</span></div>
               </div>
               <span class="badge-accent" id="perf-gpu-temp">Not available</span>
             </div>
-            <div class="chart-with-axis">
-              <div class="y-axis"><span>100%</span><span>50%</span><span>0%</span></div>
-              <svg class="sparkline" id="chart-gpu" viewBox="0 0 300 76" preserveAspectRatio="none"></svg>
+            <div class="chart-with-axis chart-grow">
+              <div class="y-axis"><span class="y-top">100%</span><span class="y-mid">50%</span><span class="y-bot">0%</span></div>
+              <svg class="sparkline" id="chart-gpu" viewBox="0 0 300 100" preserveAspectRatio="none"></svg>
             </div>
             <div class="chart-foot">
               <span class="muted small">0–100% scale</span>
@@ -204,17 +245,17 @@
             </div>
           </div>
 
-          <div class="glass-card chart-card">
+          <div class="card chart-card">
             <div class="chart-header">
               <div class="min-w-0">
                 <div class="card-label">Disk Active Time</div>
-                <div class="chart-stat"><span id="perf-disk-val">--%</span> <span class="muted" id="perf-disk-meta">R 0.0 MB/s · W 0.0 MB/s</span></div>
+                <div class="chart-stat"><span class="stat-lg" id="perf-disk-val">--%</span> <span class="muted" id="perf-disk-meta">R 0.0 MB/s · W 0.0 MB/s</span></div>
               </div>
               <span class="badge-muted" id="perf-disk-badge">Active time</span>
             </div>
-            <div class="chart-with-axis">
-              <div class="y-axis"><span>100%</span><span>50%</span><span>0%</span></div>
-              <svg class="sparkline" id="chart-disk" viewBox="0 0 300 76" preserveAspectRatio="none"></svg>
+            <div class="chart-with-axis chart-grow">
+              <div class="y-axis"><span class="y-top">100%</span><span class="y-mid">50%</span><span class="y-bot">0%</span></div>
+              <svg class="sparkline" id="chart-disk" viewBox="0 0 300 100" preserveAspectRatio="none"></svg>
             </div>
             <div class="chart-foot">
               <span class="muted small">0–100% active time</span>
@@ -226,24 +267,24 @@
 
       <!-- USAGE TAB -->
       <section id="tab-usage" class="tab-panel">
-        <div class="grid-3">
-          <div class="glass-card mini-stat">
+        <div class="usage-summary-grid">
+          <div class="card mini-stat">
             <span class="card-label">Today's Screen Time</span>
-            <strong id="usg-today">--</strong>
+            <strong class="stat-lg" id="usg-today">--</strong>
           </div>
-          <div class="glass-card mini-stat">
+          <div class="card mini-stat">
             <span class="card-label">Windows Uptime</span>
-            <strong id="usg-uptime">--</strong>
+            <strong class="stat-lg" id="usg-uptime">--</strong>
           </div>
-          <div class="glass-card mini-stat">
+          <div class="card mini-stat">
             <span class="card-label">7-Day Daily Avg</span>
-            <strong id="usg-avg">--</strong>
+            <strong class="stat-lg" id="usg-avg">--</strong>
             <span class="muted small" id="usg-avg-days">--</span>
           </div>
         </div>
 
-        <div class="grid-2-asym">
-          <div class="glass-card">
+        <div class="usage-main-grid">
+          <div class="card usage-card-fill">
             <div class="section-head">
               <div>
                 <span class="card-label">Last 7 Days (Ending Today)</span>
@@ -257,7 +298,7 @@
             <div id="weekly-bars" class="weekly-bars"></div>
           </div>
 
-          <div class="glass-card">
+          <div class="card usage-card-fill">
             <div class="section-head">
               <span class="card-label">Foreground Apps Today</span>
               <span class="muted small">Process only</span>
@@ -265,6 +306,7 @@
             <div id="top-apps-list" class="apps-list"></div>
           </div>
         </div>
+
         <div class="privacy-note">
           Privacy: Only foreground process names and active duration are recorded locally. Window titles, keystrokes, and websites are never collected.
         </div>
@@ -272,76 +314,111 @@
 
       <!-- STORAGE TAB -->
       <section id="tab-storage" class="tab-panel">
-        <div class="glass-card drive-card total-storage-card">
+        <div class="card drive-card">
           <div class="drive-top">
-            <div class="drive-title">Total Storage (All Drives)</div>
+            <div>
+              <div class="drive-title">Total Storage (All Drives)</div>
+              <div class="muted small">Combined capacity across local volumes</div>
+            </div>
             <span class="badge-accent" id="storage-total-pct">--% used</span>
           </div>
-          <div class="progress-bar">
-            <div class="progress-fill" id="storage-total-bar" style="width: 0%"></div>
-          </div>
-          <div class="drive-stats">
-            <span id="storage-total-used">-- GB used</span>
-            <span id="storage-total-free">-- GB free of -- GB</span>
+          <div class="drive-visual-row">
+            <div class="drive-donut-wrap">
+              <svg class="ring-svg" viewBox="0 0 68 68" aria-hidden="true">
+                <circle class="ring-track" cx="34" cy="34" r="27" />
+                <circle class="ring-arc" id="ring-storage-total" cx="34" cy="34" r="27" />
+              </svg>
+            </div>
+            <div class="drive-metrics-col">
+              <div class="drive-big-nums"><span id="storage-total-used">-- GB used</span> <span class="muted">·</span> <span id="storage-total-free">-- GB free</span></div>
+              <div class="progress-bar">
+                <div class="progress-fill" id="storage-total-bar" style="width: 0%"></div>
+              </div>
+              <div class="drive-legend-row">
+                <span class="legend-item"><span class="legend-swatch legend-cpu"></span>Used</span>
+                <span class="legend-item"><span class="legend-swatch legend-uptime"></span>Free (<span id="storage-total-cap">-- GB total</span>)</span>
+              </div>
+            </div>
           </div>
         </div>
-        <div id="drives-container" class="drives-stack"></div>
+        <div id="drives-container" class="drives-grid"></div>
       </section>
 
       <!-- CLEANER TAB -->
       <section id="tab-cleaner" class="tab-panel">
-        <div class="glass-card cleaner-toolbar">
+        <div class="card cleaner-toolbar">
           <div class="cleaner-meta">
             <div class="cleaner-title-row">
-              <span class="card-label" id="cleaner-mode-label">Stage 4 · Scan Only (Deletion disabled)</span>
+              <span class="card-label" id="cleaner-mode-label">Stage 5 · Safe Cleaner Ready</span>
               <span class="selected-summary" id="cleaner-selected-summary">Selected: 0 files (0 B)</span>
             </div>
             <span class="muted small">Scope: User Temp, Browser Caches &amp; Recycle Bin only · Never Passwords, Cookies, History, Site Storage, Documents, or Downloads</span>
           </div>
-          <div class="cleaner-actions">
-            <button class="btn-ghost active" id="btn-filter-all" type="button">All ages</button>
-            <button class="btn-ghost" id="btn-filter-24h" type="button">Older than 24h</button>
-            <button class="btn-secondary" id="btn-scan-cleaner" type="button">Scan</button>
-            <button class="btn-ghost" id="btn-view-folders" type="button" disabled>Scanned Folders (0)</button>
-            <button class="btn-ghost" id="btn-view-log" type="button">View Log</button>
-            <button class="btn-accent" id="btn-delete-selected" type="button" disabled title="Move ticked files to Recycle Bin">Move to Bin (0)</button>
-            <button class="btn-danger-outline" id="btn-empty-bin" type="button">View Recycle Bin (0)</button>
+
+          <div class="cleaner-controls-split">
+            <div class="cleaner-filter-group">
+              <span class="group-label">Filters</span>
+              <button class="btn-ghost active" id="btn-filter-all" type="button">All ages</button>
+              <button class="btn-ghost" id="btn-filter-24h" type="button">Older than 24h</button>
+              <div id="cleaner-category-pills" class="category-pills hidden"></div>
+            </div>
+
+            <div class="cleaner-action-group">
+              <span class="group-label">Actions</span>
+              <button class="btn-accent" id="btn-scan-cleaner" type="button">Scan</button>
+              <button class="btn-ghost" id="btn-view-folders" type="button" disabled>Scanned Folders (0)</button>
+              <button class="btn-ghost" id="btn-view-log" type="button">View Log</button>
+              <button class="btn-danger btn-with-icon" id="btn-delete-selected" type="button" disabled title="Move ticked files to Recycle Bin">
+                <svg class="btn-bin-svg" width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                  <path d="M2.5 4.5h11M6 4.5V3a1 1 0 0 1 1-1h2a1 1 0 0 1 1 1v1.5M4.5 4.5l.6 8.5a1 1 0 0 0 1 .9h3.8a1 1 0 0 0 1-.9l.6-8.5" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/>
+                </svg>
+                <span id="btn-delete-label">Move to Bin (0)</span>
+              </button>
+              <button class="btn-danger-outline btn-with-icon" id="btn-empty-bin" type="button">
+                <svg class="btn-bin-svg" width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                  <path d="M2.5 4.5h11M6 4.5V3a1 1 0 0 1 1-1h2a1 1 0 0 1 1 1v1.5M4.5 4.5l.6 8.5a1 1 0 0 0 1 .9h3.8a1 1 0 0 0 1-.9l.6-8.5" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/>
+                </svg>
+                <span id="btn-bin-label">View Recycle Bin (0)</span>
+              </button>
+            </div>
           </div>
-          <div id="cleaner-category-pills" class="category-pills hidden"></div>
+
           <div id="cleaner-browser-warn" class="browser-warn hidden"></div>
           <div id="cleaner-result-banner" class="result-banner hidden"></div>
         </div>
 
-        <div class="glass-card table-card">
-          <div class="table-scroll">
-            <table class="cleaner-table">
-              <thead>
-                <tr>
-                  <th style="width: 34px;"><input type="checkbox" id="chk-select-all" title="Select all rows on current page" /></th>
-                  <th style="width: 102px;">Category</th>
-                  <th>Path</th>
-                  <th style="width: 78px; text-align: right;">Size</th>
-                  <th style="width: 118px; text-align: right;">Modified</th>
-                </tr>
-              </thead>
-              <tbody id="cleaner-tbody"></tbody>
-            </table>
-          </div>
-          <div class="pagination-bar">
-            <span class="muted small" id="cleaner-page-info">Page 1 of 1</span>
-            <div class="pagination-btns">
-              <button class="btn-ghost btn-xs" id="btn-page-prev" type="button" disabled>Previous</button>
-              <button class="btn-ghost btn-xs" id="btn-page-next" type="button" disabled>Next</button>
+        <div class="cleaner-workspace">
+          <div class="card table-card">
+            <div class="table-scroll">
+              <table class="cleaner-table">
+                <thead>
+                  <tr>
+                    <th class="col-chk"><input type="checkbox" id="chk-select-all" title="Select all rows on current page" /></th>
+                    <th class="col-cat">Category</th>
+                    <th class="col-path">Path</th>
+                    <th class="col-size">Size</th>
+                    <th class="col-date">Modified</th>
+                  </tr>
+                </thead>
+                <tbody id="cleaner-tbody"></tbody>
+              </table>
+            </div>
+            <div class="pagination-bar">
+              <span class="muted small" id="cleaner-page-info">Page 1 of 1</span>
+              <div class="pagination-btns">
+                <button class="btn-ghost btn-xs" id="btn-page-prev" type="button" disabled>Previous</button>
+                <button class="btn-ghost btn-xs" id="btn-page-next" type="button" disabled>Next</button>
+              </div>
             </div>
           </div>
-        </div>
 
-        <div class="glass-card details-card" id="cleaner-details-card">
-          <div class="details-head">
-            <span class="card-label">Item Details</span>
-            <span class="muted small" id="detail-meta">Click any row to inspect its full path</span>
+          <div class="card details-card" id="cleaner-details-card">
+            <div class="details-head">
+              <span class="card-label">Item Details</span>
+              <span class="muted small" id="detail-meta">Click any row to inspect its full path</span>
+            </div>
+            <div class="details-path" id="detail-path">No file selected for inspection.</div>
           </div>
-          <div class="details-path" id="detail-path">No file selected for inspection.</div>
         </div>
       </section>
     </main>
@@ -356,7 +433,7 @@
 
     <!-- Scanned Folders Modal -->
     <div id="folders-modal" class="modal-backdrop hidden">
-      <div class="glass-card modal-box">
+      <div class="card modal-box">
         <div class="modal-head">
           <div>
             <div class="card-label">Exact Folders Scanned</div>
@@ -371,9 +448,9 @@
       </div>
     </div>
 
-    <!-- Recycle Bin Preview Modal -->
+    <!-- Recycle Bin Modal -->
     <div id="bin-modal" class="modal-backdrop hidden">
-      <div class="glass-card modal-box">
+      <div class="card modal-box">
         <div class="modal-head">
           <div>
             <div class="card-label">Recycle Bin Contents</div>
@@ -384,14 +461,19 @@
         <div id="bin-modal-list" class="bin-list"></div>
         <div class="modal-foot">
           <button class="btn-ghost" id="btn-cancel-bin" type="button">Close</button>
-          <button class="btn-danger-outline" id="btn-confirm-empty-bin" type="button" disabled>Empty Permanently</button>
+          <button class="btn-danger btn-with-icon" id="btn-confirm-empty-bin" type="button" disabled>
+            <svg class="btn-bin-svg" width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M2.5 4.5h11M6 4.5V3a1 1 0 0 1 1-1h2a1 1 0 0 1 1 1v1.5M4.5 4.5l.6 8.5a1 1 0 0 0 1 .9h3.8a1 1 0 0 0 1-.9l.6-8.5" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+            <span>Empty Permanently</span>
+          </button>
         </div>
       </div>
     </div>
 
     <!-- Confirm Move to Bin Modal -->
     <div id="confirm-delete-modal" class="modal-backdrop hidden">
-      <div class="glass-card modal-box">
+      <div class="card modal-box">
         <div class="modal-head">
           <div>
             <div class="card-label">Confirm Move to Recycle Bin</div>
@@ -404,14 +486,19 @@
         </div>
         <div class="modal-foot">
           <button class="btn-ghost" id="btn-cancel-delete" type="button">Cancel</button>
-          <button class="btn-accent" id="btn-confirm-delete" type="button">Move to Recycle Bin</button>
+          <button class="btn-danger btn-with-icon" id="btn-confirm-delete" type="button">
+            <svg class="btn-bin-svg" width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M2.5 4.5h11M6 4.5V3a1 1 0 0 1 1-1h2a1 1 0 0 1 1 1v1.5M4.5 4.5l.6 8.5a1 1 0 0 0 1 .9h3.8a1 1 0 0 0 1-.9l.6-8.5" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+            <span>Move to Recycle Bin</span>
+          </button>
         </div>
       </div>
     </div>
 
     <!-- Cleaner Log Modal -->
     <div id="log-modal" class="modal-backdrop hidden">
-      <div class="glass-card modal-box">
+      <div class="card modal-box">
         <div class="modal-head">
           <div>
             <div class="card-label">Cleaner Activity Log</div>

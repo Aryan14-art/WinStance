@@ -195,7 +195,7 @@ class UsageTracker:
         current_pid = os.getpid() if own_pid is None else own_pid
         if pid == current_pid:
             ident_exe = exe_name if getattr(sys, "frozen", False) else "main.py"
-            return ident_exe, "TUF Laptop Manager"
+            return ident_exe, "Laptop Manager"
 
         known = KNOWN_APP_NAMES.get(exe_name.lower())
         if known:

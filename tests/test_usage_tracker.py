@@ -149,14 +149,14 @@ class UsageTrackerTests(unittest.TestCase):
         own_exe, own_name = self.tracker.resolve_app_identity(
             own_pid, "python.exe", r"C:\Laptop Manager\.venv\Scripts\python.exe"
         )
-        self.assertEqual(own_name, "TUF Laptop Manager")
+        self.assertEqual(own_name, "Laptop Manager")
         self.assertNotEqual(own_exe, "python.exe")
 
         other_exe, other_name = self.tracker.resolve_app_identity(
             other_pid, "python.exe", ""
         )
         self.assertEqual(other_exe, "python.exe")
-        self.assertNotEqual(other_name, "TUF Laptop Manager")
+        self.assertNotEqual(other_name, "Laptop Manager")
 
         sh_exe, sh_name = self.tracker.resolve_app_identity(
             other_pid + 1, "SearchHost.exe", ""
