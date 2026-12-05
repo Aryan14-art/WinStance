@@ -67,7 +67,7 @@ class LaptopManagerAPI:
             mode = (
                 "Sandbox Test Mode (Dummy folders & mocked bin only)"
                 if self._sandbox_cleaner is not None
-                else "Stage 5 · Safe Cleaner Ready"
+                else "Safe Cleaner Ready"
             )
             return {
                 "mode": mode,
@@ -126,7 +126,7 @@ class LaptopManagerAPI:
         usage = self._usage.get_usage_snapshot()
 
         data["stage"] = (
-            "Stage 5 · Sandbox Test" if self._sandbox_cleaner is not None else "Stage 5 · Cleaner"
+            "Sandbox Test" if self._sandbox_cleaner is not None else "Stage 6 · Ready"
         )
         if live:
             data["device"] = live["device"]

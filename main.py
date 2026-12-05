@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import sys
 import threading
 import time
 from typing import Optional
@@ -19,6 +20,7 @@ from backend.config import (
     DEFAULT_WIDTH,
     MIN_HEIGHT,
     MIN_WIDTH,
+    get_data_dir,
     get_resource_dir,
     load_settings,
     save_settings,
@@ -334,9 +336,8 @@ def main() -> None:
     usage_tracker.start()
 
     res_dir = get_resource_dir()
-    sandbox_cleaner = (
-        SandboxCleanerBackend(res_dir / "test_sandbox") if args.sandbox_cleaner else None
-    )
+    sandbox_root = get_data_dir() / "test_sandbox" if getattr(sys, "frozen", False) else res_dir / "test_sandbox"
+    sandbox_cleaner = SandboxCleanerBackend(sandbox_root) if args.sandbox_cleaner else None
 
     runtime = AppRuntime(
         start_minimized=args.minimized,

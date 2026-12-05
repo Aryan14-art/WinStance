@@ -754,7 +754,7 @@ def scan_cleaner(targets: Optional[list[ScanTarget]] = None) -> dict[str, Any]:
     running_browsers = detect_running_browsers()
 
     return {
-        "mode": "Stage 5 · Safe Cleaner Ready",
+        "mode": "Safe Cleaner Ready",
         "deletion_enabled": True,
         "scanned": True,
         "running_browsers": running_browsers,
