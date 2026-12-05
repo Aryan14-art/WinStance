@@ -49,3 +49,19 @@ def set_startup_enabled(enabled: bool) -> tuple[bool, str]:
             return False, "Start with Windows disabled."
     except OSError as exc:
         return is_startup_enabled(), f"Could not update Windows startup setting: {exc}"
+
+
+def sync_startup_path_if_enabled() -> bool:
+    """If Start with Windows is already enabled, ensure its Run entry points to this executable."""
+    expected = build_startup_command()
+    try:
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER, RUN_KEY_PATH, 0, winreg.KEY_READ | winreg.KEY_SET_VALUE
+        ) as key:
+            current, _ = winreg.QueryValueEx(key, APP_RUN_NAME)
+            if str(current) != expected:
+                winreg.SetValueEx(key, APP_RUN_NAME, 0, winreg.REG_SZ, expected)
+                return True
+    except OSError:
+        pass
+    return False

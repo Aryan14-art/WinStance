@@ -14,13 +14,14 @@ from pathlib import Path
 import shutil
 import stat
 import subprocess
+import sys
 import time
 from typing import Any, Callable, Iterable, Optional
 
 import psutil
 from send2trash import send2trash
 
-from backend.config import get_data_dir
+from backend.config import get_data_dir, get_resource_dir
 
 kernel32 = ctypes.windll.kernel32
 shell32 = ctypes.windll.shell32
@@ -172,6 +173,62 @@ def is_shortcut_file(path: Path) -> bool:
     return path.suffix.lower() in SHORTCUT_EXTENSIONS
 
 
+def get_protected_app_roots() -> list[Path]:
+    """Return resolved directories belonging to Laptop Manager that the cleaner must never touch."""
+    roots: list[Path] = []
+    candidates: list[Path] = [get_data_dir()]
+    res_dir = get_resource_dir()
+    if getattr(sys, "frozen", False):
+        candidates.append(Path(sys.executable).resolve().parent)
+        if hasattr(sys, "_MEIPASS"):
+            candidates.append(Path(sys._MEIPASS))
+        candidates.append(res_dir)
+    else:
+        for sub in ("backend", "ui", "assets", "dist", "build", "tests", ".venv"):
+            candidates.append(res_dir / sub)
+
+    for cand in candidates:
+        try:
+            resolved = cand.resolve()
+            if resolved not in roots:
+                roots.append(resolved)
+        except OSError:
+            continue
+    return roots
+
+
+def is_app_protected_path(
+    path: Path, protected_roots: Optional[list[Path]] = None
+) -> bool:
+    """Return True if path is inside the app, its data/webview dir, or a PyInstaller _MEI* temp dir."""
+    parts_lower = [p.lower() for p in path.parts]
+    if any(p.startswith("_mei") for p in parts_lower):
+        return True
+    if any(p in ("ebwebview", "pywebview") for p in parts_lower):
+        return True
+
+    try:
+        if (
+            path.name.lower().startswith("tmp")
+            and path.is_dir()
+            and (path / "EBWebView").exists()
+        ):
+            return True
+    except OSError:
+        pass
+
+    roots = protected_roots if protected_roots is not None else get_protected_app_roots()
+    try:
+        resolved = path.resolve()
+    except OSError:
+        resolved = Path(os.path.abspath(str(path)))
+
+    for root in roots:
+        if resolved == root or resolved.is_relative_to(root):
+            return True
+    return False
+
+
 def is_forbidden_path(path: Path) -> bool:
     """Ensure sensitive user folders, passwords, cookies, history, and site storage are never touched."""
     lower_name = path.name.lower()
@@ -228,9 +285,15 @@ def build_default_scan_targets(
 
     targets: list[ScanTarget] = []
     seen_resolved: set[str] = set()
+    protected_roots = get_protected_app_roots()
 
     def add_target(category: str, candidate: Path) -> None:
-        if not candidate.exists() or is_reparse_or_symlink(candidate) or is_forbidden_path(candidate):
+        if (
+            not candidate.exists()
+            or is_reparse_or_symlink(candidate)
+            or is_forbidden_path(candidate)
+            or is_app_protected_path(candidate, protected_roots)
+        ):
             return
         try:
             if not candidate.is_dir():
@@ -319,9 +382,15 @@ def scan_targets(
     total_bytes = 0
     skipped_reparse = 0
     skipped_inaccessible = 0
+    protected_roots = get_protected_app_roots()
 
     for target in target_list:
-        if not target.path.exists() or is_reparse_or_symlink(target.path) or is_forbidden_path(target.path):
+        if (
+            not target.path.exists()
+            or is_reparse_or_symlink(target.path)
+            or is_forbidden_path(target.path)
+            or is_app_protected_path(target.path, protected_roots)
+        ):
             skipped_reparse += 1
             continue
 
@@ -334,7 +403,11 @@ def scan_targets(
                     for entry in it:
                         entry_path = Path(entry.path)
                         try:
-                            if is_reparse_or_symlink(entry_path) or is_forbidden_path(entry_path):
+                            if (
+                                is_reparse_or_symlink(entry_path)
+                                or is_forbidden_path(entry_path)
+                                or is_app_protected_path(entry_path, protected_roots)
+                            ):
                                 skipped_reparse += 1
                                 continue
                             if entry.is_dir(follow_symlinks=False):
@@ -510,6 +583,8 @@ def _is_within_approved_roots(
     """Verify path and every parent up to an approved root are real paths without reparse points."""
     if ".." in path.parts:
         return False, "Path traversal ('..') blocked"
+    if is_app_protected_path(path):
+        return False, "Protected app path"
     if not resolved_roots:
         return False, "No approved folders provided"
 

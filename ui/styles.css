@@ -871,7 +871,7 @@ input:focus-visible {
 .day-val { font-size: 10.5px; color: var(--text-secondary); white-space: nowrap; }
 .day-val-nodata { font-size: 9.5px; color: var(--text-muted); white-space: nowrap; }
 .day-bar-wrap.nodata { background: transparent; border-style: dashed; border-color: var(--border-color); }
-.day-label { font-size: 11px; color: var(--text-secondary); }
+.day-label { font-size: 11px; color: var(--text-secondary); white-space: nowrap; }
 
 .apps-list { display: flex; flex-direction: column; gap: 9px; flex: 1; }
 .app-row { display: flex; flex-direction: column; gap: 4px; }
@@ -919,7 +919,42 @@ input:focus-visible {
 }
 
 /* Cleaner Tab */
-.cleaner-toolbar { display: flex; flex-direction: column; gap: 8px; }
+#tab-cleaner.active {
+  height: 100%;
+  overflow: hidden;
+}
+
+.cleaner-toolbar {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+@media (max-width: 959px) {
+  #tab-cleaner .cleaner-workspace {
+    overflow: hidden;
+  }
+
+  #tab-cleaner .details-card {
+    flex-shrink: 0;
+    max-height: 88px;
+    overflow-y: auto;
+  }
+}
+
+@media (max-height: 460px) {
+  #tab-cleaner.active {
+    height: auto;
+    overflow: visible;
+  }
+
+  #tab-cleaner .cleaner-toolbar {
+    position: sticky;
+    top: 0;
+    z-index: 6;
+  }
+}
 .cleaner-meta { display: flex; flex-direction: column; gap: 2px; }
 .cleaner-title-row { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; }
 .selected-summary { font-size: 11.5px; color: var(--graph-line); font-weight: 600; }
@@ -1051,12 +1086,12 @@ button:disabled {
   flex-direction: column;
   flex: 1;
   height: 100%;
-  min-height: 180px;
+  min-height: 0;
 }
 
 .table-scroll {
   flex: 1;
-  min-height: 120px;
+  min-height: 80px;
   overflow-y: auto;
   overflow-x: hidden;
 }
@@ -1066,7 +1101,8 @@ button:disabled {
 .col-cat { width: 92px; }
 .col-path { width: auto; }
 .col-size { width: 70px; text-align: right !important; }
-.col-date { width: 106px; text-align: right !important; }
+.col-date { width: 126px; text-align: right !important; white-space: nowrap; }
+.date-cell { white-space: nowrap; }
 .cleaner-table th {
   position: sticky; top: 0; text-align: left; padding: 7px 8px; font-size: 11px; font-weight: 600;
   color: var(--text-secondary); background: var(--bg-raised); border-bottom: 1px solid var(--border-color); z-index: 2;

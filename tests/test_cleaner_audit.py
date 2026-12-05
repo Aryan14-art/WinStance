@@ -283,6 +283,59 @@ class CleanerAuditTests(unittest.TestCase):
         self.assertTrue(changed.exists())
         self.assertTrue(self.outside_file.exists())
 
+    def test_blocks_app_files_webview_and_pyinstaller_mei_temp_folders(self) -> None:
+        mei_dir = self.sandbox.temp_dir / "_MEI12345"
+        mei_dir.mkdir()
+        mei_file = mei_dir / "python312.dll"
+        mei_file.write_bytes(b"dll")
+
+        wv_dir = self.sandbox.temp_dir / "tmpabc123" / "EBWebView"
+        wv_dir.mkdir(parents=True)
+        wv_file = wv_dir / "Ruleset Data"
+        wv_file.write_bytes(b"rules")
+        wv_top = self.sandbox.temp_dir / "tmpabc123" / "lock.txt"
+        wv_top.write_bytes(b"lock")
+
+        safe_file = self.sandbox.temp_dir / "safe_cache.tmp"
+        safe_file.write_bytes(b"ok")
+
+        scan = scan_targets([ScanTarget("User Temp", self.sandbox.temp_dir)])
+        scanned_paths = {Path(i["path"]) for i in scan["items"]}
+        self.assertNotIn(mei_file, scanned_paths)
+        self.assertNotIn(wv_file, scanned_paths)
+        self.assertNotIn(wv_top, scanned_paths)
+        self.assertIn(safe_file, scanned_paths)
+
+        # Also block crafted delete requests targeting _MEI* or EBWebView even if injected
+        injected = [
+            {
+                "id": "mei-1",
+                "category": "User Temp",
+                "path": str(mei_file),
+                "size_bytes": mei_file.stat().st_size,
+                "mtime_ts": mei_file.stat().st_mtime,
+            },
+            {
+                "id": "wv-1",
+                "category": "User Temp",
+                "path": str(wv_file),
+                "size_bytes": wv_file.stat().st_size,
+                "mtime_ts": wv_file.stat().st_mtime,
+            },
+        ]
+        res = delete_cleaner_items(
+            item_ids=["mei-1", "wv-1"],
+            scanned_items=injected,
+            trash_fn=self.sandbox.move_to_mock_bin,
+            log_path=self.sandbox.log_path,
+            allowed_roots=[self.sandbox.temp_dir],
+        )
+        self.assertEqual(res["moved_count"], 0)
+        self.assertEqual(res["failed_count"], 2)
+        self.assertEqual(res["failed_reasons"], {"Protected app path": 2})
+        self.assertTrue(mei_file.exists())
+        self.assertTrue(wv_file.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

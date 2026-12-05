@@ -330,13 +330,13 @@
               </svg>
             </div>
             <div class="drive-metrics-col">
-              <div class="drive-big-nums"><span id="storage-total-used">-- GB used</span> <span class="muted">·</span> <span id="storage-total-free">-- GB free</span></div>
+              <div class="drive-big-nums"><span id="storage-total-used">-- GB used</span> <span class="muted">·</span> <span id="storage-total-free">-- GB free</span> <span class="muted">·</span> <span id="storage-total-cap">-- GB total</span></div>
               <div class="progress-bar">
                 <div class="progress-fill" id="storage-total-bar" style="width: 0%"></div>
               </div>
               <div class="drive-legend-row">
-                <span class="legend-item"><span class="legend-swatch legend-cpu"></span>Used</span>
-                <span class="legend-item"><span class="legend-swatch legend-uptime"></span>Free (<span id="storage-total-cap">-- GB total</span>)</span>
+                <span class="legend-item"><span class="legend-swatch legend-cpu"></span><span id="storage-total-used-legend">Used (--%)</span></span>
+                <span class="legend-item"><span class="legend-swatch legend-uptime"></span><span id="storage-total-free-legend">Free (--%)</span></span>
               </div>
             </div>
           </div>
@@ -349,7 +349,7 @@
         <div class="card cleaner-toolbar">
           <div class="cleaner-meta">
             <div class="cleaner-title-row">
-              <span class="card-label" id="cleaner-mode-label">Stage 5 · Safe Cleaner Ready</span>
+              <span class="card-label" id="cleaner-mode-label">Safe Cleaner Ready</span>
               <span class="selected-summary" id="cleaner-selected-summary">Selected: 0 files (0 B)</span>
             </div>
             <span class="muted small">Scope: User Temp, Browser Caches &amp; Recycle Bin only · Never Passwords, Cookies, History, Site Storage, Documents, or Downloads</span>

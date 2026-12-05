@@ -23,8 +23,10 @@ from backend.config import (
     get_data_dir,
     get_resource_dir,
     load_settings,
+    migrate_legacy_data_if_needed,
     save_settings,
 )
+from backend.startup import sync_startup_path_if_enabled
 from backend.telemetry import TelemetrySampler
 from backend.usage_tracker import UsageTracker
 from backend.win32_helpers import (
@@ -319,6 +321,9 @@ def main() -> None:
         guard.release()
         return
 
+    migrate_legacy_data_if_needed()
+    sync_startup_path_if_enabled()
+
     settings = load_settings()
     width = max(MIN_WIDTH, int(settings.get("window_width") or DEFAULT_WIDTH))
     height = max(MIN_HEIGHT, int(settings.get("window_height") or DEFAULT_HEIGHT))
@@ -382,7 +387,14 @@ def main() -> None:
     window.events.shown += runtime.on_shown
 
     try:
-        webview.start(func=runtime.on_webview_ready, icon=icon_path, debug=False)
+        webview_storage = get_data_dir() / "webview2"
+        webview_storage.mkdir(parents=True, exist_ok=True)
+        webview.start(
+            func=runtime.on_webview_ready,
+            icon=icon_path,
+            debug=False,
+            storage_path=str(webview_storage),
+        )
     finally:
         runtime.quitting = True
         runtime._stop_event.set()

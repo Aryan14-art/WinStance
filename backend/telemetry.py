@@ -822,8 +822,37 @@ class TelemetrySampler:
             for stale_pid in [p for p in self._proc_cache if p not in active_pids]:
                 self._proc_cache.pop(stale_pid, None)
 
-        by_cpu = sorted(rows, key=lambda r: (r["cpu_pct"], r["mem_mb"]), reverse=True)[:limit]
-        by_mem = sorted(rows, key=lambda r: (r["mem_mb"], r["cpu_pct"]), reverse=True)[:limit]
+        grouped: dict[str, dict[str, Any]] = {}
+        for row in rows:
+            key = row["name"]
+            bucket = grouped.get(key)
+            if bucket is None:
+                grouped[key] = {
+                    "base_name": key,
+                    "count": 1,
+                    "cpu_pct": float(row["cpu_pct"]),
+                    "mem_mb": float(row["mem_mb"]),
+                }
+            else:
+                bucket["count"] += 1
+                bucket["cpu_pct"] += float(row["cpu_pct"])
+                bucket["mem_mb"] += float(row["mem_mb"])
+
+        aggregated: list[dict[str, Any]] = []
+        for entry in grouped.values():
+            count = int(entry["count"])
+            display = f"{entry['base_name']} ({count})" if count > 1 else entry["base_name"]
+            aggregated.append(
+                {
+                    "name": display,
+                    "count": count,
+                    "cpu_pct": round(min(100.0, entry["cpu_pct"]), 1),
+                    "mem_mb": round(entry["mem_mb"], 1),
+                }
+            )
+
+        by_cpu = sorted(aggregated, key=lambda r: (r["cpu_pct"], r["mem_mb"]), reverse=True)[:limit]
+        by_mem = sorted(aggregated, key=lambda r: (r["mem_mb"], r["cpu_pct"]), reverse=True)[:limit]
         return {"by_cpu": by_cpu, "by_memory": by_mem}
 
     def _sample_once(self) -> None:

@@ -375,6 +375,7 @@ function renderStorage(data) {
   const totalFree = drives.reduce((s, d) => s + d.free_gb, 0);
   const totalCap = drives.reduce((s, d) => s + d.total_gb, 0);
   const totalPct = totalCap > 0 ? (totalUsed / totalCap) * 100 : 0;
+  const totalFreePct = Math.max(0, 100 - totalPct);
 
   document.getElementById("storage-total-pct").textContent = `${totalPct.toFixed(0)}% used`;
   document.getElementById("storage-total-bar").style.width = `${totalPct.toFixed(1)}%`;
@@ -383,11 +384,15 @@ function renderStorage(data) {
   document.getElementById("storage-total-free").textContent = `${totalFree.toFixed(0)} GB free`;
   document.getElementById("storage-total-cap").textContent =
     `${totalCap.toLocaleString(undefined, { maximumFractionDigits: 0 })} GB total`;
+  document.getElementById("storage-total-used-legend").textContent = `Used (${totalPct.toFixed(1)}%)`;
+  document.getElementById("storage-total-free-legend").textContent = `Free (${totalFreePct.toFixed(1)}%)`;
 
   const container = document.getElementById("drives-container");
   container.innerHTML = drives
     .map(
-      (d) => `
+      (d) => {
+        const freePct = Math.max(0, 100 - (Number(d.used_pct) || 0));
+        return `
       <div class="card drive-card">
         <div class="drive-top">
           <div>
@@ -399,16 +404,17 @@ function renderStorage(data) {
         <div class="drive-visual-row">
           ${buildDonutSvg(d.used_pct)}
           <div class="drive-metrics-col">
-            <div class="drive-big-nums">${d.used_gb} GB used <span class="muted">·</span> ${d.free_gb} GB free</div>
+            <div class="drive-big-nums">${d.used_gb} GB used <span class="muted">·</span> ${d.free_gb} GB free <span class="muted">·</span> ${d.total_gb} GB total</div>
             <div class="progress-bar"><div class="progress-fill" style="width:${d.used_pct}%"></div></div>
             <div class="drive-legend-row">
               <span class="legend-item"><span class="legend-swatch legend-cpu"></span>Used (${d.used_pct.toFixed(1)}%)</span>
-              <span class="legend-item"><span class="legend-swatch legend-uptime"></span>Free of ${d.total_gb} GB</span>
+              <span class="legend-item"><span class="legend-swatch legend-uptime"></span>Free (${freePct.toFixed(1)}%)</span>
             </div>
           </div>
         </div>
       </div>
-    `
+    `;
+      }
     )
     .join("");
 }
@@ -478,7 +484,8 @@ function renderCategoryPills(cleaner) {
   pillsEl.innerHTML = totals
     .map((c) => {
       const activeCls = c.category === cleanerCategory ? "active" : "";
-      return `<button type="button" class="cat-pill ${activeCls}" data-cat="${escapeHtml(c.category)}">${escapeHtml(c.category)} (${c.count.toLocaleString()} · ${formatBytes(c.bytes)})</button>`;
+      const label = c.category === "All" ? "All categories" : c.category;
+      return `<button type="button" class="cat-pill ${activeCls}" data-cat="${escapeHtml(c.category)}">${escapeHtml(label)} (${c.count.toLocaleString()} · ${formatBytes(c.bytes)})</button>`;
     })
     .join("");
 
@@ -603,7 +610,7 @@ function renderCleaner(data) {
             <td><span class="badge-muted">${escapeHtml(item.category)}</span></td>
             <td class="path-cell" title="${escapeHtml(item.path)}">${escapeHtml(item.path)}</td>
             <td style="text-align:right;">${formatBytes(item.size_bytes)}</td>
-            <td style="text-align:right; color: var(--text-secondary);">${escapeHtml(item.modified)}</td>
+            <td class="date-cell" style="text-align:right; color: var(--text-secondary);">${escapeHtml(item.modified)}</td>
           </tr>
         `;
       })

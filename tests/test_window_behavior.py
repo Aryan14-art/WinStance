@@ -155,10 +155,11 @@ class WindowAndThemeTests(unittest.TestCase):
                 self.assertIn("python.exe", names)
                 self.assertIn("Memory Compression", names)
 
-            # Fast Win32 NtQuerySystemInformation path checks exact mapping and CPU delta
+            # Fast Win32 NtQuerySystemInformation path checks grouping with counts and exact names
             sample_rows = [
                 (os.getpid(), "python.exe", 50 * 1024 * 1024, 1_000_000),
                 (os.getpid() + 5000, "python.exe", 20 * 1024 * 1024, 500_000),
+                (os.getpid() + 5002, "python.exe", 30 * 1024 * 1024, 600_000),
                 (os.getpid() + 5001, "MemCompression", 120 * 1024 * 1024, 2_000_000),
             ]
             with patch("backend.telemetry.TelemetrySampler._query_processes_snapshot", return_value=sample_rows):
@@ -166,8 +167,10 @@ class WindowAndThemeTests(unittest.TestCase):
                 res_nt = telemetry._read_top_processes(limit=10)
                 nt_names = [p["name"] for p in res_nt["by_memory"]]
                 self.assertIn("Laptop Manager", nt_names)
-                self.assertIn("python.exe", nt_names)
+                self.assertIn("python.exe (2)", nt_names)
                 self.assertIn("Memory Compression", nt_names)
+                py_row = next(p for p in res_nt["by_memory"] if p["name"] == "python.exe (2)")
+                self.assertAlmostEqual(py_row["mem_mb"], 50.0, places=1)
         finally:
             telemetry.stop()
 
@@ -220,6 +223,62 @@ class WindowAndThemeTests(unittest.TestCase):
             self.assertEqual(moves[0], (285, 110, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE))
             on_end.assert_called_once()
         cancel_native_drag()
+
+    def test_legacy_data_migration_merges_once_without_double_counting(self) -> None:
+        import sqlite3
+        import tempfile
+        from backend.config import migrate_legacy_data_if_needed
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src = root / "src_data"
+            dst = root / "exe_data"
+            src.mkdir()
+            dst.mkdir()
+
+            (src / "settings.json").write_text('{"window_width": 800}', encoding="utf-8")
+            (src / "cleaner.log").write_text("[ok] log\n", encoding="utf-8")
+
+            s_conn = sqlite3.connect(str(src / "usage.db"))
+            with s_conn:
+                s_conn.execute("CREATE TABLE daily_usage (date TEXT PRIMARY KEY, active_seconds REAL, uptime_seconds REAL)")
+                s_conn.execute("CREATE TABLE app_usage (date TEXT, exe_name TEXT, display_name TEXT, seconds REAL, PRIMARY KEY (date, exe_name))")
+                s_conn.execute("INSERT INTO daily_usage VALUES ('2026-12-05', 12000.0, 15000.0)")
+                s_conn.execute("INSERT INTO app_usage VALUES ('2026-12-05', 'chrome.exe', 'Google Chrome', 3000.0)")
+            s_conn.close()
+
+            d_conn = sqlite3.connect(str(dst / "usage.db"))
+            with d_conn:
+                d_conn.execute("CREATE TABLE daily_usage (date TEXT PRIMARY KEY, active_seconds REAL, uptime_seconds REAL)")
+                d_conn.execute("CREATE TABLE app_usage (date TEXT, exe_name TEXT, display_name TEXT, seconds REAL, PRIMARY KEY (date, exe_name))")
+                d_conn.execute("INSERT INTO daily_usage VALUES ('2026-12-05', 400.0, 16000.0)")
+                d_conn.execute("INSERT INTO app_usage VALUES ('2026-12-05', 'chrome.exe', 'Google Chrome', 120.0)")
+            d_conn.close()
+
+            first = migrate_legacy_data_if_needed(target_dir=dst, legacy_dir=src)
+            second = migrate_legacy_data_if_needed(target_dir=dst, legacy_dir=src)
+            self.assertTrue(first)
+            self.assertFalse(second)
+            self.assertTrue((dst / "settings.json").exists())
+            self.assertTrue((dst / "cleaner.log").exists())
+
+            check = sqlite3.connect(str(dst / "usage.db"))
+            act, up = check.execute("SELECT active_seconds, uptime_seconds FROM daily_usage WHERE date='2026-12-05'").fetchone()
+            app_sec = check.execute("SELECT seconds FROM app_usage WHERE date='2026-12-05' AND exe_name='chrome.exe'").fetchone()[0]
+            check.close()
+            self.assertEqual((act, up), (12400.0, 16000.0))
+            self.assertEqual(app_sec, 3120.0)
+
+    def test_ui_audit_fixes_present(self) -> None:
+        html = Path("ui/index.html").read_text(encoding="utf-8")
+        js = Path("ui/app.js").read_text(encoding="utf-8")
+        css = Path("ui/styles.css").read_text(encoding="utf-8")
+        self.assertIn("All categories", js)
+        self.assertIn("storage-total-used-legend", html)
+        self.assertIn("storage-total-free-legend", html)
+        self.assertNotIn("Free of ${d.total_gb}", js)
+        self.assertIn("#tab-cleaner.active", css)
+        self.assertIn(".date-cell { white-space: nowrap; }", css)
 
 
 if __name__ == "__main__":
