@@ -285,13 +285,18 @@ function renderUsage(data) {
 
   document.getElementById("usg-today").textContent =
     formatDuration(todayRow.active_seconds, todayRow.active_minutes);
+  const todayStatusEl = document.getElementById("usg-today-status");
+  if (todayStatusEl) {
+    todayStatusEl.textContent = todayRow.status_label || "In progress";
+  }
   document.getElementById("usg-uptime").textContent = formatMinutes(liveUptimeMin);
+  const hasAtLeast = completedDays.some((d) => Boolean(d.at_least));
   if (completedDays.length > 0) {
-    document.getElementById("usg-avg").textContent = formatDuration(avgActiveSec, 0);
+    const avgLabel = formatDuration(avgActiveSec, 0);
+    document.getElementById("usg-avg").textContent = hasAtLeast ? `At least ${avgLabel}` : avgLabel;
     document.getElementById("usg-avg-days").textContent =
-      completedDays.length === 1
-        ? "From 1 completed day"
-        : `From ${completedDays.length} completed days`;
+      (completedDays.length === 1 ? "From 1 completed day" : `From ${completedDays.length} completed days`) +
+      (hasAtLeast ? " (includes 'At least' days)" : "");
   } else {
     document.getElementById("usg-avg").textContent = "Not enough data";
     document.getElementById("usg-avg-days").textContent = "Needs 1 completed day";
@@ -323,15 +328,19 @@ function renderUsage(data) {
       const actStyle = actSec > 0 ? `height:${actPct.toFixed(2)}%; min-height:2px;` : "height:0; min-height:0;";
       const activeText = formatDuration(actSec, d.active_minutes);
       const uptimeText = formatDuration(d.uptime_seconds, d.uptime_minutes);
+      const statusText = d.is_today ? "In progress" : (d.at_least ? "At least" : "");
+      const statusLine = statusText ? `<div class="day-status">${statusText}</div>` : "";
+      const tipHead = statusText ? `${d.full_label} · ${statusText}` : d.full_label;
       return `
         <div class="day-col">
-          <div class="day-tooltip">${d.full_label}<br/>Active: ${activeText} · Awake time: ${uptimeText}</div>
+          <div class="day-tooltip">${tipHead}<br/>Active: ${d.at_least ? "At least " : ""}${activeText} · Awake time: ${uptimeText}</div>
           <div class="day-val">${formatBarValue(actSec)}</div>
           <div class="day-bar-wrap">
             <div class="day-bar-uptime" style="${upStyle}"></div>
             <div class="day-bar-active" style="${actStyle}"></div>
           </div>
           <div class="day-label">${d.day}</div>
+          ${statusLine}
         </div>
       `;
     })

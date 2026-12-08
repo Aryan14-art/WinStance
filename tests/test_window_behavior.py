@@ -301,6 +301,101 @@ class WindowAndThemeTests(unittest.TestCase):
         self.assertNotIn("Free of ${d.total_gb}", js)
         self.assertIn("#tab-cleaner.active", css)
         self.assertIn(".date-cell { white-space: nowrap; }", css)
+        self.assertIn("In progress", html)
+        self.assertIn("In progress", js)
+        self.assertIn("At least", js)
+
+    def test_at_least_and_in_progress_status_labels_without_complete(self) -> None:
+        import sqlite3
+        import tempfile
+        from datetime import date, timedelta
+
+        with tempfile.TemporaryDirectory() as td:
+            db_path = Path(td) / "u_status.db"
+            today = date(2026, 12, 8)
+            d_at_least = (today - timedelta(days=3)).isoformat()  # Dec 5
+            d_normal = (today - timedelta(days=1)).isoformat()    # Dec 7
+            d_today = today.isoformat()                           # Dec 8
+
+            con = sqlite3.connect(str(db_path))
+            with con:
+                con.execute("CREATE TABLE daily_usage (date TEXT PRIMARY KEY, active_seconds REAL, uptime_seconds REAL, quality TEXT NOT NULL DEFAULT '')")
+                con.execute("CREATE TABLE app_usage (date TEXT, exe_name TEXT, display_name TEXT, seconds REAL, PRIMARY KEY (date, exe_name))")
+                con.execute("INSERT INTO daily_usage VALUES (?, 13329.56, 16502.36, 'at_least')", (d_at_least,))
+                con.execute("INSERT INTO daily_usage VALUES (?, 12275.66, 14126.45, '')", (d_normal,))
+                con.execute("INSERT INTO daily_usage VALUES (?, 300.0, 500.0, '')", (d_today,))
+            con.close()
+
+            tr = UsageTracker(db_path=db_path, seed_boot_uptime=False)
+            try:
+                snap = tr.get_usage_snapshot(today_override=today)
+                by_date = {d["date"]: d for d in snap["weekly_history"]}
+                self.assertTrue(by_date[d_at_least]["at_least"])
+                self.assertEqual(by_date[d_at_least]["status_label"], "At least")
+                self.assertFalse(by_date[d_normal]["at_least"])
+                self.assertEqual(by_date[d_normal]["status_label"], "")
+                self.assertFalse(by_date[d_today]["at_least"])
+                self.assertEqual(by_date[d_today]["status_label"], "In progress")
+            finally:
+                tr.stop()
+
+    def test_nvml_v2_and_disk_idle_pdh_conversion(self) -> None:
+        from types import SimpleNamespace
+        import backend.telemetry as tel_mod
+
+        fake_nvml = MagicMock()
+        fake_nvml.nvmlMemory_v2 = 2
+        fake_nvml.NVML_TEMPERATURE_GPU = 0
+        fake_nvml.NVML_CLOCK_GRAPHICS = 0
+        fake_nvml.nvmlDeviceGetHandleByIndex.return_value = "gpu0"
+        fake_nvml.nvmlDeviceGetName.return_value = b"RTX 3050"
+        fake_nvml.nvmlDeviceGetUtilizationRates.return_value = SimpleNamespace(gpu=12)
+        fake_nvml.nvmlDeviceGetMemoryInfo.return_value = SimpleNamespace(
+            used=int(1.1 * (1024 ** 3)), total=4 * (1024 ** 3), reserved=134 * (1024 ** 2)
+        )
+        fake_nvml.nvmlDeviceGetTemperature.return_value = 48
+        fake_nvml.nvmlDeviceGetClockInfo.return_value = 210
+
+        with patch.object(tel_mod, "pynvml", fake_nvml):
+            ts = TelemetrySampler(10)
+            try:
+                gpu = ts._read_gpu()
+                self.assertEqual(gpu["vram_used_gb"], 1.1)
+                self.assertEqual(gpu["vram_total_gb"], 4.0)
+                fake_nvml.nvmlDeviceGetMemoryInfo.assert_called_with("gpu0", version=2)
+            finally:
+                ts.stop()
+
+        # Verify PDH monitor computes 100 - % Idle Time (mocking pdh values)
+        mon = tel_mod._PdhMonitor.__new__(tel_mod._PdhMonitor)
+        mon.query = 1
+        mon.c_disk_time = 10
+        mon.c_disk_read = 11
+        mon.c_disk_write = 12
+        mon.c_cpu_perf = 13
+        mon.disk_available = True
+        mon.cpu_perf_available = False
+        mon._primed = True
+
+        # Return 97.5% idle time, 2*MIB read, 1*MIB write
+        vals = iter([97.5, 2.0 * tel_mod.MIB, 1.0 * tel_mod.MIB])
+
+        def fake_get_fmt(_c, _t, _r, fmt_ptr):
+            obj = fmt_ptr._obj
+            obj.CStatus = tel_mod.PDH_CSTATUS_VALID_DATA
+            obj.value.doubleValue = next(vals)
+            return 0
+
+        with (
+            patch.object(tel_mod.pdh, "PdhCollectQueryData", return_value=0),
+            patch.object(tel_mod.pdh, "PdhGetFormattedCounterValue", side_effect=fake_get_fmt),
+        ):
+            disk_res, _ = mon.collect()
+            self.assertIsNotNone(disk_res)
+            assert disk_res is not None
+            self.assertAlmostEqual(disk_res[0], 2.5, places=2)
+            self.assertAlmostEqual(disk_res[1], 2.0, places=2)
+            self.assertAlmostEqual(disk_res[2], 1.0, places=2)
 
 
 if __name__ == "__main__":

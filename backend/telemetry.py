@@ -336,7 +336,7 @@ class _PdhMonitor:
             if pdh.PdhOpenQueryW(None, 0, ctypes.byref(self.query)) != 0:
                 return
             r1 = pdh.PdhAddEnglishCounterW(
-                self.query, r"\PhysicalDisk(_Total)\% Disk Time", 0, ctypes.byref(self.c_disk_time)
+                self.query, r"\PhysicalDisk(_Total)\% Idle Time", 0, ctypes.byref(self.c_disk_time)
             )
             r2 = pdh.PdhAddEnglishCounterW(
                 self.query, r"\PhysicalDisk(_Total)\Disk Read Bytes/sec", 0, ctypes.byref(self.c_disk_read)
@@ -383,7 +383,7 @@ class _PdhMonitor:
                 parsed.append(float(fmt.value.doubleValue))
             if ok:
                 disk_vals = (
-                    max(0.0, min(100.0, parsed[0])),
+                    max(0.0, min(100.0, 100.0 - parsed[0])),
                     max(0.0, parsed[1] / MIB),
                     max(0.0, parsed[2] / MIB),
                 )
@@ -500,7 +500,14 @@ class TelemetrySampler:
         except Exception:
             pass
         try:
-            mem = pynvml.nvmlDeviceGetMemoryInfo(self._gpu_handle)
+            v2 = getattr(pynvml, "nvmlMemory_v2", None)
+            if v2 is not None:
+                try:
+                    mem = pynvml.nvmlDeviceGetMemoryInfo(self._gpu_handle, version=v2)
+                except Exception:
+                    mem = pynvml.nvmlDeviceGetMemoryInfo(self._gpu_handle)
+            else:
+                mem = pynvml.nvmlDeviceGetMemoryInfo(self._gpu_handle)
             vram_used = round(mem.used / GIB, 1)
             vram_total = round(mem.total / GIB, 1)
         except Exception:

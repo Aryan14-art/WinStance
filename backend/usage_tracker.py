@@ -143,10 +143,19 @@ class UsageTracker:
                 CREATE TABLE IF NOT EXISTS daily_usage (
                     date TEXT PRIMARY KEY,
                     active_seconds REAL NOT NULL DEFAULT 0,
-                    uptime_seconds REAL NOT NULL DEFAULT 0
+                    uptime_seconds REAL NOT NULL DEFAULT 0,
+                    quality TEXT NOT NULL DEFAULT ''
                 )
                 """
             )
+            cols = {
+                row[1]
+                for row in self._conn.execute("PRAGMA table_info(daily_usage)").fetchall()
+            }
+            if "quality" not in cols:
+                self._conn.execute(
+                    "ALTER TABLE daily_usage ADD COLUMN quality TEXT NOT NULL DEFAULT ''"
+                )
             self._conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS app_usage (
@@ -360,9 +369,9 @@ class UsageTracker:
 
         with self._lock:
             daily_rows = {
-                row[0]: (float(row[1]), float(row[2]))
+                row[0]: (float(row[1]), float(row[2]), str(row[3] or ""))
                 for row in self._conn.execute(
-                    "SELECT date, active_seconds, uptime_seconds FROM daily_usage WHERE date >= ? AND date <= ?",
+                    "SELECT date, active_seconds, uptime_seconds, COALESCE(quality, '') FROM daily_usage WHERE date >= ? AND date <= ?",
                     (start_day.isoformat(), today_str),
                 ).fetchall()
             }
@@ -373,10 +382,11 @@ class UsageTracker:
                 or bool(self._pending_apps)
             )
             if has_pending and start_day.isoformat() <= self._pending_day <= today_str:
-                cur_a, cur_u = daily_rows.get(self._pending_day, (0.0, 0.0))
+                cur_a, cur_u, cur_q = daily_rows.get(self._pending_day, (0.0, 0.0, ""))
                 daily_rows[self._pending_day] = (
                     cur_a + self._pending_active_sec,
                     cur_u + self._pending_uptime_sec,
+                    cur_q,
                 )
 
             app_totals: dict[str, dict[str, Any]] = {}
@@ -421,7 +431,9 @@ class UsageTracker:
             d_str = d.isoformat()
             is_today = d == today
             tracked = d_str in daily_rows
-            active_sec, uptime_sec = daily_rows.get(d_str, (0.0, 0.0))
+            active_sec, uptime_sec, quality = daily_rows.get(d_str, (0.0, 0.0, ""))
+            at_least = bool(tracked and not is_today and quality == "at_least")
+            status_label = "In progress" if is_today else ("At least" if at_least else "")
             weekly_history.append(
                 {
                     "date": d_str,
@@ -429,6 +441,8 @@ class UsageTracker:
                     "full_label": f"{d.strftime('%a, %b %d')}" + (" (Today)" if is_today else ""),
                     "is_today": is_today,
                     "tracked": tracked,
+                    "at_least": at_least,
+                    "status_label": status_label,
                     "active_seconds": int(round(active_sec)),
                     "uptime_seconds": int(round(uptime_sec)),
                     "active_minutes": round(active_sec / 60.0, 1),

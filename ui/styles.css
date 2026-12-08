@@ -872,6 +872,7 @@ input:focus-visible {
 .day-val-nodata { font-size: 9.5px; color: var(--text-muted); white-space: nowrap; }
 .day-bar-wrap.nodata { background: transparent; border-style: dashed; border-color: var(--border-color); }
 .day-label { font-size: 11px; color: var(--text-secondary); white-space: nowrap; }
+.day-status { font-size: 9.5px; color: var(--text-muted); white-space: nowrap; line-height: 1.1; }
 
 .apps-list { display: flex; flex-direction: column; gap: 9px; flex: 1; }
 .app-row { display: flex; flex-direction: column; gap: 4px; }
