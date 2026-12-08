@@ -397,6 +397,26 @@ class WindowAndThemeTests(unittest.TestCase):
             self.assertAlmostEqual(disk_res[1], 2.0, places=2)
             self.assertAlmostEqual(disk_res[2], 1.0, places=2)
 
+    def test_cpu_percent_uses_get_system_times_deltas(self) -> None:
+        import backend.telemetry as tel_mod
+
+        # Win32 GetSystemTimes: kernel already includes idle -> total = d_kernel + d_user = 1000, idle = 850 -> busy = 15%
+        self.assertAlmostEqual(
+            tel_mod.compute_cpu_percent_from_system_times((1000, 2000, 500), (1850, 2900, 600)),
+            15.0,
+            places=3,
+        )
+        self.assertIsNone(tel_mod.compute_cpu_percent_from_system_times((100, 200, 50), (100, 200, 50)))
+
+        samples = iter([(1000, 2000, 500), (1000, 2000, 500), (1750, 2850, 650)])
+        with patch.object(tel_mod, "_read_system_times", side_effect=lambda: next(samples)):
+            ts = TelemetrySampler(10)
+            try:
+                pct = ts._read_cpu_percent()
+                self.assertAlmostEqual(pct, 25.0, places=3)
+            finally:
+                ts.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

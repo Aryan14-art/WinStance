@@ -115,6 +115,32 @@ class SYSTEM_POWER_STATUS(ctypes.Structure):
     ]
 
 
+def _filetime_to_int(ft: wintypes.FILETIME) -> int:
+    return (int(ft.dwHighDateTime) << 32) | int(ft.dwLowDateTime)
+
+
+def _read_system_times() -> Optional[tuple[int, int, int]]:
+    """Return (idle, kernel, user) 100ns ticks via Win32 GetSystemTimes."""
+    idle, kernel, user = wintypes.FILETIME(), wintypes.FILETIME(), wintypes.FILETIME()
+    if not kernel32.GetSystemTimes(ctypes.byref(idle), ctypes.byref(kernel), ctypes.byref(user)):
+        return None
+    return (_filetime_to_int(idle), _filetime_to_int(kernel), _filetime_to_int(user))
+
+
+def compute_cpu_percent_from_system_times(
+    prev: tuple[int, int, int], cur: tuple[int, int, int]
+) -> Optional[float]:
+    """Compute % Processor Time from two GetSystemTimes (idle, kernel, user) snapshots."""
+    d_idle = cur[0] - prev[0]
+    d_kernel = cur[1] - prev[1]
+    d_user = cur[2] - prev[2]
+    d_total = d_kernel + d_user  # Win32 GetSystemTimes kernel already includes idle time
+    if d_total <= 0:
+        return None
+    busy = max(0, d_total - max(0, d_idle))
+    return max(0.0, min(100.0, (busy / d_total) * 100.0))
+
+
 class PDH_FMT_COUNTERVALUE(ctypes.Structure):
     class _VALUE(ctypes.Union):
         _fields_ = [
@@ -449,7 +475,7 @@ class TelemetrySampler:
 
         self._latest_snapshot: dict[str, Any] = {}
 
-        psutil.cpu_percent(interval=None)
+        self._prev_cpu_times: Optional[tuple[int, int, int]] = _read_system_times()
         self._init_nvml()
         self._refresh_slow_hardware()
         self._sample_once()
@@ -865,8 +891,22 @@ class TelemetrySampler:
         by_mem = sorted(aggregated, key=lambda r: (r["mem_mb"], r["cpu_pct"]), reverse=True)[:limit]
         return {"by_cpu": by_cpu, "by_memory": by_mem}
 
+    def _read_cpu_percent(self) -> float:
+        """Compute total CPU% from Win32 GetSystemTimes deltas (matches % Processor Time)."""
+        cur = _read_system_times()
+        if cur is not None and self._prev_cpu_times is not None:
+            pct = compute_cpu_percent_from_system_times(self._prev_cpu_times, cur)
+            if pct is not None:
+                self._prev_cpu_times = cur
+                return pct
+            return 0.0
+        if cur is not None:
+            self._prev_cpu_times = cur
+            return 0.0
+        return float(psutil.cpu_percent(interval=None))
+
     def _sample_once(self) -> None:
-        cpu_pct = round(psutil.cpu_percent(interval=None))
+        cpu_pct = round(self._read_cpu_percent())
         phys_cores = psutil.cpu_count(logical=False) or 0
         log_cores = psutil.cpu_count(logical=True) or 0
         cpu_cores = f"{phys_cores}C / {log_cores}T" if phys_cores else f"{log_cores}T"
