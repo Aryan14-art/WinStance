@@ -8,6 +8,13 @@ let pollInFlight = false;
 let pollTimerId = null;
 const selectedCleanerMap = new Map();
 
+let usageViewMode = "week";
+let usageWeekOffset = 0;
+let usageSelectedDate = null;
+let cachedWeekView = null;
+let cachedDayView = null;
+let usageLastAutoRefresh = 0;
+
 function escapeHtml(str) {
   return String(str ?? "")
     .replace(/&/g, "&amp;")
@@ -31,6 +38,359 @@ function formatBarValue(seconds) {
   if (s < 60) return `${s}s`;
   if (s < 3600) return `${Math.round(s / 60)}m`;
   return `${(s / 3600).toFixed(1)}h`;
+}
+
+function renderAppsCollection(container, apps) {
+  if (!container) return;
+  if (!apps || !apps.length) {
+    container.innerHTML = `<div class="muted small">No foreground app usage recorded for this selection.</div>`;
+    return;
+  }
+  const maxAppSec = Math.max(1, ...apps.map((a) => a.seconds ?? (a.minutes || 0) * 60));
+  container.innerHTML = apps
+    .map((a) => {
+      const secs = a.seconds ?? (a.minutes || 0) * 60;
+      const pct = Math.round((secs / maxAppSec) * 100);
+      const shareText = a.share_pct !== undefined ? `${a.share_pct}%` : "";
+      const vidTag =
+        a.video_seconds !== null && a.video_seconds !== undefined && a.video_seconds > 0
+          ? `<span class="app-share">(${formatDuration(a.video_seconds)} video)</span>`
+          : "";
+      return `
+        <div class="app-row app-row-clickable" data-app-exe="${escapeHtml(a.exe)}" title="Click to view daily history">
+          <div class="app-row-top">
+            <span>${escapeHtml(a.name)}<span class="app-exe">(${escapeHtml(a.exe)})</span></span>
+            <span class="app-row-metrics">
+              ${vidTag}
+              ${shareText ? `<span class="app-share">${shareText}</span>` : ""}
+              <strong>${formatDuration(a.seconds, a.minutes)}</strong>
+            </span>
+          </div>
+          <div class="progress-bar"><div class="progress-fill" style="width:${pct}%"></div></div>
+        </div>
+      `;
+    })
+    .join("");
+}
+
+function setUsageMode(mode) {
+  usageViewMode = mode === "day" ? "day" : "week";
+  const isDay = usageViewMode === "day";
+  document.getElementById("btn-usage-week")?.classList.toggle("active", !isDay);
+  document.getElementById("btn-usage-day")?.classList.toggle("active", isDay);
+  document.getElementById("usage-week-nav")?.classList.toggle("hidden", isDay);
+  document.getElementById("usage-day-nav")?.classList.toggle("hidden", !isDay);
+  document.getElementById("usage-week-panel")?.classList.toggle("hidden", isDay);
+  document.getElementById("usage-day-panel")?.classList.toggle("hidden", !isDay);
+}
+
+function renderWeekPanel(weekData) {
+  if (!weekData) return;
+  cachedWeekView = weekData;
+  const days = weekData.days || [];
+
+  const lblEl = document.getElementById("usg-week-label");
+  if (lblEl) lblEl.textContent = weekData.label || "--";
+  const prevBtn = document.getElementById("btn-week-prev");
+  const nextBtn = document.getElementById("btn-week-next");
+  if (prevBtn) prevBtn.disabled = !weekData.can_go_prev;
+  if (nextBtn) nextBtn.disabled = !weekData.can_go_next;
+
+  const metaEl = document.getElementById("week-meta-strip");
+  if (metaEl) {
+    const totalStr =
+      weekData.tracked_days_count > 0
+        ? `${weekData.has_at_least ? "At least " : ""}${formatDuration(weekData.total_seconds)}`
+        : "No data";
+    const avgStr =
+      weekData.completed_avg_seconds !== null && weekData.completed_avg_seconds !== undefined
+        ? `${weekData.completed_has_at_least ? "At least " : ""}${formatDuration(weekData.completed_avg_seconds)} (${weekData.completed_days_count} completed)`
+        : "Not enough data";
+
+    let compHtml = "";
+    const comp = weekData.comparison;
+    if (comp && comp.available) {
+      const sign = comp.delta_avg_seconds > 0 ? "+" : comp.delta_avg_seconds < 0 ? "-" : "";
+      const absDelta = formatDuration(Math.abs(comp.delta_avg_seconds));
+      const pctText =
+        comp.delta_pct !== null && comp.delta_pct !== undefined
+          ? ` (${comp.delta_pct > 0 ? "+" : ""}${comp.delta_pct}%)`
+          : "";
+      const cls = comp.delta_avg_seconds > 0 ? "delta-up" : comp.delta_avg_seconds < 0 ? "delta-down" : "";
+      compHtml = `<span class="usage-meta-item">vs Prev (${escapeHtml(comp.basis)}): <span class="${cls}">${sign}${absDelta}${pctText}</span> · ${escapeHtml(comp.note)}</span>`;
+    } else if (comp && comp.not_comparable) {
+      compHtml = `<span class="usage-meta-item">vs Prev: <strong>${escapeHtml(comp.label || "Not comparable")}</strong> · ${escapeHtml(comp.reason)}</span>`;
+    } else {
+      compHtml = `<span class="usage-meta-item">${escapeHtml(comp?.reason || "Previous week has no tracked data")}</span>`;
+    }
+
+    metaEl.innerHTML = `
+      <span class="usage-meta-item">Week total: <strong>${escapeHtml(totalStr)}</strong> (${weekData.tracked_days_count} tracked days)</span>
+      <span class="usage-meta-item">Completed avg: <strong>${escapeHtml(avgStr)}</strong></span>
+      ${compHtml}
+    `;
+  }
+
+  const maxSec = Math.max(
+    60,
+    ...days.map((d) => Math.max(d.uptime_seconds || 0, d.active_seconds || 0))
+  );
+  const barsEl = document.getElementById("weekly-bars");
+  if (barsEl) {
+    barsEl.innerHTML = days
+      .map((d) => {
+        if (!d.tracked) {
+          return `
+            <div class="day-col nodata-col">
+              <div class="day-tooltip">${escapeHtml(d.full_label)}<br/>No data</div>
+              <div class="day-val-nodata">No data</div>
+              <div class="day-bar-wrap nodata"></div>
+              <div class="day-label">${escapeHtml(d.day)}</div>
+              <div class="day-status">&nbsp;</div>
+            </div>
+          `;
+        }
+        const upSec = d.uptime_seconds || 0;
+        const actSec = d.active_seconds || 0;
+        const vidSec = d.video_recorded ? (d.video_seconds || 0) : 0;
+        const activeOnlySec = Math.max(0, actSec - vidSec);
+
+        const upPct = upSec > 0 ? Math.min(100, (upSec / maxSec) * 100) : 0;
+        const totalPct = actSec > 0 ? Math.min(100, (actSec / maxSec) * 100) : 0;
+        const vidFrac = actSec > 0 ? (vidSec / actSec) * 100 : 0;
+        const actOnlyFrac = Math.max(0, 100 - vidFrac);
+
+        const upStyle = upSec > 0 ? `height:${upPct.toFixed(4)}%; min-height:2px;` : "height:0; min-height:0;";
+        const stackStyle = actSec > 0 ? `height:${totalPct.toFixed(4)}%; min-height:2px;` : "height:0; min-height:0;";
+        const vidStyle = vidSec > 0 ? `height:${vidFrac.toFixed(4)}%;` : "height:0;";
+        const actOnlyStyle = activeOnlySec > 0 ? `height:${actOnlyFrac.toFixed(4)}%;` : "height:0;";
+
+        const activeText = formatDuration(actSec, d.active_minutes);
+        const uptimeText = formatDuration(upSec, d.uptime_minutes);
+        const videoText = d.video_recorded ? formatDuration(vidSec) : "Not recorded";
+        const statusText = d.status_label || "";
+        const statusLine = `<div class="day-status">${statusText ? escapeHtml(statusText) : "&nbsp;"}</div>`;
+        const tipHead = statusText ? `${escapeHtml(d.full_label)} · ${escapeHtml(statusText)}` : escapeHtml(d.full_label);
+        const selectedCls = usageViewMode === "day" && usageSelectedDate === d.date ? "selected-day" : "";
+
+        return `
+          <div class="day-col ${selectedCls}" data-day-date="${escapeHtml(d.date)}">
+            <div class="day-tooltip">${tipHead}<br/>Total: ${d.at_least ? "At least " : ""}${activeText} · Video: ${videoText} · Awake time: ${uptimeText}</div>
+            <div class="day-val">${formatBarValue(actSec)}</div>
+            <div class="day-bar-wrap">
+              <div class="day-bar-uptime" style="${upStyle}"></div>
+              <div class="day-bar-stack" style="${stackStyle}">
+                <div class="day-bar-video-seg" style="${vidStyle}"></div>
+                <div class="day-bar-active-seg" style="${actOnlyStyle}"></div>
+              </div>
+            </div>
+            <div class="day-label">${escapeHtml(d.day)}</div>
+            ${statusLine}
+          </div>
+        `;
+      })
+      .join("");
+  }
+
+  const weekAppsTitle = document.getElementById("week-apps-title");
+  if (weekAppsTitle) {
+    const cnt = (weekData.top_apps || []).length;
+    weekAppsTitle.textContent = cnt > 0 ? `Top Apps (${cnt})` : "Top Apps";
+  }
+  renderAppsCollection(document.getElementById("top-apps-list"), weekData.top_apps || []);
+}
+
+function syncDaySelectOptions(recordedDates, selectedDate) {
+  const sel = document.getElementById("usg-day-select");
+  if (!sel) return;
+  const datesDesc = [...(recordedDates || [])].sort().reverse();
+  if (selectedDate && !datesDesc.includes(selectedDate)) {
+    datesDesc.unshift(selectedDate);
+  }
+  const todayStr = state?.usage?.today_date || "";
+  sel.innerHTML = datesDesc
+    .map((d) => {
+      const label = d === todayStr ? `${d} (Today)` : d;
+      return `<option value="${escapeHtml(d)}"${d === selectedDate ? " selected" : ""}>${escapeHtml(label)}</option>`;
+    })
+    .join("");
+
+  const idx = datesDesc.indexOf(selectedDate);
+  const prevBtn = document.getElementById("btn-day-prev");
+  const nextBtn = document.getElementById("btn-day-next");
+  if (prevBtn) prevBtn.disabled = idx < 0 || idx >= datesDesc.length - 1;
+  if (nextBtn) nextBtn.disabled = idx <= 0;
+}
+
+function renderDayPanel(dayData) {
+  if (!dayData) return;
+  cachedDayView = dayData;
+  usageSelectedDate = dayData.date;
+
+  syncDaySelectOptions(state?.usage?.recorded_dates || [], dayData.date);
+
+  document.getElementById("day-view-date").textContent = dayData.full_label || dayData.date;
+  const pill = document.getElementById("day-status-badge");
+  if (pill) {
+    if (dayData.status_label) {
+      pill.textContent = dayData.status_label;
+      pill.classList.remove("hidden");
+      pill.classList.toggle("live", Boolean(dayData.is_today));
+    } else {
+      pill.classList.add("hidden");
+    }
+  }
+
+  const subEl = document.getElementById("day-view-sub");
+  if (subEl) {
+    if (!dayData.tracked) {
+      subEl.textContent = "No usage data recorded for this date.";
+    } else if (dayData.partial) {
+      subEl.textContent = `Stored total includes earlier usage (${formatDuration(dayData.post_upgrade_seconds)} recorded in sessions after upgrade).`;
+    } else if (dayData.at_least) {
+      subEl.textContent = "Marked 'At least' from combined earlier logs.";
+    } else if (dayData.is_pre_upgrade) {
+      subEl.textContent = "Recorded before hourly and video session tracking.";
+    } else {
+      subEl.textContent = "Exact session-backed total (active + confirmed video).";
+    }
+  }
+
+  document.getElementById("day-total-val").textContent = dayData.tracked
+    ? `${dayData.at_least ? "At least " : ""}${formatDuration(dayData.total_seconds)}`
+    : "No data";
+
+  let videoVal = "Not recorded";
+  if (!dayData.tracked) {
+    videoVal = "No data";
+  } else if (!dayData.video_recorded) {
+    videoVal = "Not recorded";
+  } else if (dayData.video_note) {
+    videoVal = dayData.video_note;
+  } else {
+    const vSec = dayData.video_seconds || 0;
+    const pct = dayData.total_seconds > 0 ? Math.round((vSec / dayData.total_seconds) * 100) : 0;
+    videoVal = `${formatDuration(vSec)} (${pct}%)`;
+  }
+  document.getElementById("day-video-val").textContent = videoVal;
+
+  const noteEl = document.getElementById("day-hourly-note");
+  if (noteEl) {
+    if (dayData.hourly_note && dayData.has_hourly) {
+      noteEl.textContent = dayData.hourly_note;
+      noteEl.classList.remove("hidden");
+    } else {
+      noteEl.classList.add("hidden");
+    }
+  }
+
+  const chartEl = document.getElementById("day-hourly-chart");
+  if (chartEl) {
+    if (!dayData.tracked) {
+      chartEl.innerHTML = `<div class="hourly-empty-state">No usage recorded on this date.</div>`;
+    } else if (!dayData.has_hourly) {
+      chartEl.innerHTML = `<div class="hourly-empty-state">Hourly detail not recorded</div>`;
+    } else {
+      const hours = dayData.hours || [];
+      const maxH = Math.max(60, ...hours.map((h) => h.total_seconds || 0));
+      const tickSet = new Set([0, 6, 12, 18, 23]);
+      chartEl.innerHTML = `
+        <div class="hour-bars-grid">
+          ${hours
+            .map((h) => {
+              const tot = h.total_seconds || 0;
+              const act = h.active_seconds || 0;
+              const vid = h.video_seconds || 0;
+              const totPct = tot > 0 ? Math.min(100, (tot / maxH) * 100) : 0;
+              const vidFrac = tot > 0 ? (vid / tot) * 100 : 0;
+              const actFrac = Math.max(0, 100 - vidFrac);
+              const stackStyle = tot > 0 ? `height:${totPct.toFixed(4)}%; min-height:2px;` : "height:0;";
+              const vidStyle = vid > 0 ? `height:${vidFrac.toFixed(4)}%;` : "height:0;";
+              const actStyle = act > 0 ? `height:${actFrac.toFixed(4)}%;` : "height:0;";
+              const tip = `${h.label} · Total: ${formatDuration(tot)} (Active: ${formatDuration(act)}, Video: ${formatDuration(vid)})`;
+              return `
+                <div class="hour-col">
+                  <div class="hour-tooltip">${escapeHtml(tip)}</div>
+                  <div class="hour-bar-wrap">
+                    <div class="day-bar-stack" style="${stackStyle}">
+                      <div class="day-bar-video-seg" style="${vidStyle}"></div>
+                      <div class="day-bar-active-seg" style="${actStyle}"></div>
+                    </div>
+                  </div>
+                  <div class="hour-label">${tickSet.has(h.hour) ? h.short_label : "&nbsp;"}</div>
+                </div>
+              `;
+            })
+            .join("")}
+        </div>
+      `;
+    }
+  }
+
+  const dayApps = dayData.apps || [];
+  document.getElementById("day-apps-title").textContent = `All Apps (${dayApps.length})`;
+  const metaEl = document.getElementById("day-apps-meta");
+  if (metaEl) {
+    metaEl.textContent =
+      dayData.tracked && dayData.app_sum_seconds !== dayData.total_seconds
+        ? `App sum ${formatDuration(dayData.app_sum_seconds)} · Click app`
+        : "Click app for daily history";
+  }
+  renderAppsCollection(document.getElementById("day-apps-list"), dayApps);
+}
+
+async function loadWeekView(offset) {
+  usageWeekOffset = Math.min(0, Number(offset) || 0);
+  if (!window.pywebview?.api) return;
+  const data = await window.pywebview.api.get_usage_week(usageWeekOffset);
+  renderWeekPanel(data);
+}
+
+async function loadDayView(dateStr) {
+  if (!dateStr || !window.pywebview?.api) return;
+  usageSelectedDate = dateStr;
+  const data = await window.pywebview.api.get_usage_day(dateStr);
+  renderDayPanel(data);
+}
+
+async function openAppHistory(exeName) {
+  if (!exeName || !window.pywebview?.api) return;
+  const hist = await window.pywebview.api.get_app_history(exeName);
+  document.getElementById("app-modal-title").textContent = `${hist.name} (${hist.exe})`;
+  document.getElementById("app-modal-sub").textContent =
+    `Total: ${hist.has_at_least ? "At least " : ""}${formatDuration(hist.total_seconds)} across ${hist.days_used} recorded day${hist.days_used === 1 ? "" : "s"}`;
+
+  const listEl = document.getElementById("app-modal-list");
+  const rows = hist.history || [];
+  if (!rows.length) {
+    listEl.innerHTML = `<div class="muted small">No recorded usage for this app.</div>`;
+  } else {
+    const maxSec = Math.max(1, ...rows.map((r) => r.seconds || 0));
+    listEl.innerHTML = rows
+      .map((r) => {
+        const pct = Math.round(((r.seconds || 0) / maxSec) * 100);
+        const badge = r.status_label ? `<span class="day-status-pill${r.is_today ? " live" : ""}">${escapeHtml(r.status_label)}</span>` : "";
+        let vidLabel;
+        if (r.video_seconds === null || r.video_seconds === undefined) {
+          vidLabel = "Video: Not recorded";
+        } else if (r.partial) {
+          vidLabel = `Video: ${formatDuration(r.video_seconds)} (after upgrade)`;
+        } else {
+          vidLabel = `Video: ${formatDuration(r.video_seconds)}`;
+        }
+        return `
+          <div class="app-history-row">
+            <div class="app-history-top">
+              <span><strong>${escapeHtml(r.full_label)}</strong> ${badge}</span>
+              <span><span class="muted small">${escapeHtml(vidLabel)}</span> &nbsp; <strong>${r.at_least ? "At least " : ""}${formatDuration(r.seconds)}</strong></span>
+            </div>
+            <div class="progress-bar"><div class="progress-fill" style="width:${pct}%"></div></div>
+          </div>
+        `;
+      })
+      .join("");
+  }
+  document.getElementById("app-history-modal").classList.remove("hidden");
 }
 
 function formatMinutes(totalMin) {
@@ -302,72 +662,19 @@ function renderUsage(data) {
     document.getElementById("usg-avg-days").textContent = "Needs 1 completed day";
   }
 
-  const maxSec = Math.max(
-    60,
-    ...history.map((d) => Math.max(d.uptime_seconds || 0, d.active_seconds || 0))
-  );
-  const barsEl = document.getElementById("weekly-bars");
-  barsEl.innerHTML = history
-    .map((d) => {
-      if (!d.tracked) {
-        return `
-          <div class="day-col">
-            <div class="day-tooltip">${d.full_label}<br/>No data</div>
-            <div class="day-val-nodata">No data</div>
-            <div class="day-bar-wrap nodata"></div>
-            <div class="day-label">${d.day}</div>
-          </div>
-        `;
-      }
-
-      const upSec = d.uptime_seconds || 0;
-      const actSec = d.active_seconds || 0;
-      const upPct = upSec > 0 ? Math.min(100, (upSec / maxSec) * 100) : 0;
-      const actPct = actSec > 0 ? Math.min(100, (actSec / maxSec) * 100) : 0;
-      const upStyle = upSec > 0 ? `height:${upPct.toFixed(2)}%; min-height:2px;` : "height:0; min-height:0;";
-      const actStyle = actSec > 0 ? `height:${actPct.toFixed(2)}%; min-height:2px;` : "height:0; min-height:0;";
-      const activeText = formatDuration(actSec, d.active_minutes);
-      const uptimeText = formatDuration(d.uptime_seconds, d.uptime_minutes);
-      const statusText = d.is_today ? "In progress" : (d.at_least ? "At least" : "");
-      const statusLine = statusText ? `<div class="day-status">${statusText}</div>` : "";
-      const tipHead = statusText ? `${d.full_label} · ${statusText}` : d.full_label;
-      return `
-        <div class="day-col">
-          <div class="day-tooltip">${tipHead}<br/>Active: ${d.at_least ? "At least " : ""}${activeText} · Awake time: ${uptimeText}</div>
-          <div class="day-val">${formatBarValue(actSec)}</div>
-          <div class="day-bar-wrap">
-            <div class="day-bar-uptime" style="${upStyle}"></div>
-            <div class="day-bar-active" style="${actStyle}"></div>
-          </div>
-          <div class="day-label">${d.day}</div>
-          ${statusLine}
-        </div>
-      `;
-    })
-    .join("");
-
-  const apps = usg.top_apps || [];
-  const appsEl = document.getElementById("top-apps-list");
-  if (!apps.length) {
-    appsEl.innerHTML = `<div class="muted small">Tracking active foreground apps... Use apps for a few seconds to populate.</div>`;
-    return;
+  if (!usageSelectedDate && usg.today_date) {
+    usageSelectedDate = usg.today_date;
   }
-  const maxAppSec = Math.max(1, ...apps.map((a) => a.seconds ?? a.minutes * 60));
-  appsEl.innerHTML = apps
-    .map((a) => {
-      const secs = a.seconds ?? a.minutes * 60;
-      const pct = Math.round((secs / maxAppSec) * 100);
-      return `
-        <div class="app-row">
-          <div class="app-row-top">
-            <span>${a.name}<span class="app-exe">(${a.exe})</span></span>
-            <span>${formatDuration(a.seconds, a.minutes)}</span>
-          </div>
-          <div class="progress-bar"><div class="progress-fill" style="width:${pct}%"></div></div>
-        </div>
-      `;
-    })
-    .join("");
+
+  const nowMs = Date.now();
+  const isUsageActive = document.getElementById("tab-usage")?.classList.contains("active");
+  if (!cachedWeekView || (isUsageActive && usageViewMode === "week" && usageWeekOffset === 0 && nowMs - usageLastAutoRefresh >= 2000)) {
+    usageLastAutoRefresh = nowMs;
+    loadWeekView(usageWeekOffset);
+  } else if (isUsageActive && usageViewMode === "day" && usageSelectedDate === usg.today_date && nowMs - usageLastAutoRefresh >= 2000) {
+    usageLastAutoRefresh = nowMs;
+    loadDayView(usageSelectedDate);
+  }
 }
 
 function buildDonutSvg(usedPct) {
@@ -743,7 +1050,75 @@ function wireEvents() {
       btn.classList.add("active");
       btn.setAttribute("aria-selected", "true");
       document.getElementById(`tab-${btn.dataset.tab}`).classList.add("active");
+      if (btn.dataset.tab === "usage") {
+        if (usageViewMode === "day" && usageSelectedDate) {
+          loadDayView(usageSelectedDate);
+        } else {
+          loadWeekView(usageWeekOffset);
+        }
+      }
     });
+  });
+
+  document.getElementById("btn-usage-week")?.addEventListener("click", () => {
+    setUsageMode("week");
+    loadWeekView(usageWeekOffset);
+  });
+
+  document.getElementById("btn-usage-day")?.addEventListener("click", () => {
+    setUsageMode("day");
+    const target = usageSelectedDate || state?.usage?.today_date || (state?.usage?.recorded_dates || []).slice(-1)[0];
+    if (target) loadDayView(target);
+  });
+
+  document.getElementById("btn-week-prev")?.addEventListener("click", () => {
+    loadWeekView(usageWeekOffset - 1);
+  });
+
+  document.getElementById("btn-week-next")?.addEventListener("click", () => {
+    loadWeekView(usageWeekOffset + 1);
+  });
+
+  document.getElementById("usg-day-select")?.addEventListener("change", (e) => {
+    if (e.target.value) loadDayView(e.target.value);
+  });
+
+  document.getElementById("btn-day-prev")?.addEventListener("click", () => {
+    const datesDesc = [...(state?.usage?.recorded_dates || [])].sort().reverse();
+    const idx = datesDesc.indexOf(usageSelectedDate);
+    if (idx >= 0 && idx + 1 < datesDesc.length) loadDayView(datesDesc[idx + 1]);
+  });
+
+  document.getElementById("btn-day-next")?.addEventListener("click", () => {
+    const datesDesc = [...(state?.usage?.recorded_dates || [])].sort().reverse();
+    const idx = datesDesc.indexOf(usageSelectedDate);
+    if (idx > 0) loadDayView(datesDesc[idx - 1]);
+  });
+
+  document.getElementById("weekly-bars")?.addEventListener("click", (e) => {
+    const col = e.target.closest(".day-col[data-day-date]");
+    if (!col) return;
+    const dStr = col.getAttribute("data-day-date");
+    if (dStr) {
+      setUsageMode("day");
+      loadDayView(dStr);
+    }
+  });
+
+  ["top-apps-list", "day-apps-list"].forEach((listId) => {
+    document.getElementById(listId)?.addEventListener("click", (e) => {
+      const row = e.target.closest(".app-row-clickable[data-app-exe]");
+      if (!row) return;
+      openAppHistory(row.getAttribute("data-app-exe"));
+    });
+  });
+
+  document.getElementById("btn-close-app-modal")?.addEventListener("click", () => {
+    document.getElementById("app-history-modal")?.classList.add("hidden");
+  });
+
+  document.getElementById("btn-ok-app-modal")?.addEventListener("click", () => {
+    document.getElementById("app-history-modal")?.classList.add("hidden");
   });
 
   document.getElementById("btn-minimize").addEventListener("click", () => {

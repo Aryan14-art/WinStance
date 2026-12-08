@@ -9,6 +9,7 @@ from datetime import date, datetime, timedelta
 import hashlib
 import logging
 from logging.handlers import RotatingFileHandler
+import math
 import msvcrt
 import os
 from pathlib import Path
@@ -21,16 +22,34 @@ from typing import Any, Callable, Optional
 import psutil
 
 from backend.config import get_data_dir
+from backend.telemetry import query_system_process_names
 
 user32 = ctypes.windll.user32
 kernel32 = ctypes.windll.kernel32
 version_dll = ctypes.windll.version
 powrprof = ctypes.windll.powrprof
 
+user32.GetThreadDesktop.restype = wintypes.HANDLE
+user32.OpenInputDesktop.restype = wintypes.HANDLE
+user32.GetProcessWindowStation.restype = wintypes.HANDLE
+
 DESKTOP_READOBJECTS = 0x0001
+UOI_NAME = 2
 IDLE_THRESHOLD_SECONDS = 300.0  # 5 minutes
 FLUSH_INTERVAL_SECONDS = 10.0   # <= 10s max crash loss
 VIDEO_ELIGIBLE_EXES: frozenset[str] = frozenset({"chrome.exe", "brave.exe"})
+
+# XInput controller idle detection constants (Microsoft standard dead zones)
+XINPUT_POLL_INTERVAL_SECONDS = 0.20  # 5 Hz (>= 4x/sec)
+XINPUT_EMPTY_RESCAN_SECONDS = 5.0    # Probe empty slots only every few seconds
+XINPUT_MAX_USERS = 4
+XINPUT_ERROR_SUCCESS = 0
+XINPUT_ERROR_DEVICE_NOT_CONNECTED = 1167
+XINPUT_GAMEPAD_LEFT_THUMB_DEADZONE = 7849
+XINPUT_GAMEPAD_RIGHT_THUMB_DEADZONE = 8689
+XINPUT_GAMEPAD_TRIGGER_THRESHOLD = 30
+XINPUT_STICK_MOVE_DELTA = 2500.0     # Excess movement beyond deadzone required to register
+XINPUT_TRIGGER_MOVE_DELTA = 12       # Trigger delta beyond threshold 30 required to register
 
 KNOWN_APP_NAMES: dict[str, str] = {
     "searchhost.exe": "Windows Search",
@@ -113,18 +132,256 @@ def get_idle_seconds() -> float:
     return elapsed_ms / 1000.0
 
 
+def _get_user_object_name(handle: Optional[int]) -> Optional[str]:
+    """Return UOI_NAME for a Win32 desktop or window station handle."""
+    if not handle:
+        return None
+    buf = ctypes.create_unicode_buffer(256)
+    needed = wintypes.DWORD(0)
+    ok = user32.GetUserObjectInformationW(
+        handle, UOI_NAME, buf, ctypes.sizeof(buf), ctypes.byref(needed)
+    )
+    if not ok:
+        return None
+    return buf.value or None
+
+
+def can_see_active_input_desktop() -> bool:
+    """Return True only when this thread runs on the active WinSta0 input desktop."""
+    h_ws = user32.GetProcessWindowStation()
+    ws_name = _get_user_object_name(h_ws)
+    if not ws_name or ws_name.lower() != "winsta0":
+        return False
+
+    h_thread = user32.GetThreadDesktop(kernel32.GetCurrentThreadId())
+    thread_name = _get_user_object_name(h_thread)
+    if not thread_name:
+        return False
+
+    h_input = user32.OpenInputDesktop(0, False, DESKTOP_READOBJECTS)
+    if h_input:
+        try:
+            input_name = _get_user_object_name(h_input)
+        finally:
+            user32.CloseDesktop(h_input)
+        return bool(input_name and input_name.lower() == thread_name.lower())
+
+    # OpenInputDesktop fails under UAC/Winlogon lock screen on the real WinSta0\Default desktop;
+    # keep lock handling distinct from hidden/alternate desktops like exebox-*.
+    return thread_name.lower() == "default"
+
+
 def is_workstation_locked() -> bool:
     """Return True when the active desktop cannot be opened (lock screen / UAC)."""
     hdesk = user32.OpenInputDesktop(0, False, DESKTOP_READOBJECTS)
     if not hdesk:
         return True
-    user32.CloseDesktop(hdesk)
+    try:
+        input_name = _get_user_object_name(hdesk)
+        h_thread = user32.GetThreadDesktop(kernel32.GetCurrentThreadId())
+        thread_name = _get_user_object_name(h_thread)
+    finally:
+        user32.CloseDesktop(hdesk)
+    if input_name and thread_name and input_name.lower() != thread_name.lower():
+        return True
     return False
 
 
 def detect_sleep_gap(dt_mono: float, dt_wall: float) -> bool:
     """Return True when monotonic or wall-clock delta indicates system sleep/hibernation."""
     return dt_mono > 5.0 or abs(dt_wall - dt_mono) > 5.0
+
+
+class XINPUT_GAMEPAD(ctypes.Structure):
+    _fields_ = [
+        ("wButtons", wintypes.WORD),
+        ("bLeftTrigger", ctypes.c_ubyte),
+        ("bRightTrigger", ctypes.c_ubyte),
+        ("sThumbLX", ctypes.c_short),
+        ("sThumbLY", ctypes.c_short),
+        ("sThumbRX", ctypes.c_short),
+        ("sThumbRY", ctypes.c_short),
+    ]
+
+
+class XINPUT_STATE(ctypes.Structure):
+    _fields_ = [
+        ("dwPacketNumber", wintypes.DWORD),
+        ("Gamepad", XINPUT_GAMEPAD),
+    ]
+
+
+@dataclass(frozen=True)
+class ControllerSnapshot:
+    """Minimal raw XInput controller reading for transient delta comparison."""
+
+    buttons: int
+    left_trigger: int
+    right_trigger: int
+    lx: int
+    ly: int
+    rx: int
+    ry: int
+
+
+@dataclass
+class _ControllerSlotAnchor:
+    buttons: int
+    lt: int
+    rt: int
+    l_stick: tuple[float, float]
+    r_stick: tuple[float, float]
+
+
+def _normalize_stick(x: int, y: int, deadzone: int) -> tuple[float, float]:
+    """Return deadzone-subtracted 2D vector; (0, 0) anywhere inside Microsoft deadzone."""
+    mag = math.hypot(x, y)
+    if mag <= deadzone or mag == 0.0:
+        return (0.0, 0.0)
+    excess = mag - deadzone
+    return ((x / mag) * excess, (y / mag) * excess)
+
+
+def _normalize_trigger(val: int) -> int:
+    """Return excess trigger value above Microsoft threshold (<=30 -> 0)."""
+    return (val - XINPUT_GAMEPAD_TRIGGER_THRESHOLD) if val > XINPUT_GAMEPAD_TRIGGER_THRESHOLD else 0
+
+
+def _load_xinput_get_state() -> Optional[Callable[[int, Any], int]]:
+    """Load XInputGetState from XInput1_4, XInput9_1_0, or XInput1_3 without installing packages."""
+    for dll_name in ("xinput1_4", "xinput9_1_0", "xinput1_3"):
+        try:
+            dll = ctypes.WinDLL(dll_name)
+            fn = dll.XInputGetState
+            fn.argtypes = [wintypes.DWORD, ctypes.POINTER(XINPUT_STATE)]
+            fn.restype = wintypes.DWORD
+            return fn
+        except OSError:
+            continue
+    return None
+
+
+class XInputMonitor:
+    """Detects genuine XInput controller activity while ignoring drift, stuck holds, and disconnects.
+
+    Stores only the monotonic timestamp of the latest activity (never button masks or axis history).
+    """
+
+    def __init__(
+        self,
+        read_slot_fn: Optional[Callable[[int], Optional[ControllerSnapshot]]] = None,
+        empty_rescan_sec: float = XINPUT_EMPTY_RESCAN_SECONDS,
+    ) -> None:
+        self._empty_rescan_sec = max(0.5, float(empty_rescan_sec))
+        self._xinput_fn = None if read_slot_fn is not None else _load_xinput_get_state()
+        self._read_slot_fn = read_slot_fn or self._default_read_slot
+        self._state_buf = XINPUT_STATE()
+
+        self._slots: dict[int, _ControllerSlotAnchor] = {}
+        self._last_empty_scan_mono: float = -self._empty_rescan_sec
+        self.last_activity_mono: Optional[float] = None
+
+    @property
+    def connected_count(self) -> int:
+        return len(self._slots)
+
+    def _default_read_slot(self, slot: int) -> Optional[ControllerSnapshot]:
+        if self._xinput_fn is None:
+            return None
+        rc = self._xinput_fn(slot, ctypes.byref(self._state_buf))
+        if rc != XINPUT_ERROR_SUCCESS:
+            return None
+        gp = self._state_buf.Gamepad
+        return ControllerSnapshot(
+            buttons=int(gp.wButtons),
+            left_trigger=int(gp.bLeftTrigger),
+            right_trigger=int(gp.bRightTrigger),
+            lx=int(gp.sThumbLX),
+            ly=int(gp.sThumbLY),
+            rx=int(gp.sThumbRX),
+            ry=int(gp.sThumbRY),
+        )
+
+    @staticmethod
+    def _make_anchor(snap: ControllerSnapshot) -> _ControllerSlotAnchor:
+        return _ControllerSlotAnchor(
+            buttons=snap.buttons,
+            lt=_normalize_trigger(snap.left_trigger),
+            rt=_normalize_trigger(snap.right_trigger),
+            l_stick=_normalize_stick(snap.lx, snap.ly, XINPUT_GAMEPAD_LEFT_THUMB_DEADZONE),
+            r_stick=_normalize_stick(snap.rx, snap.ry, XINPUT_GAMEPAD_RIGHT_THUMB_DEADZONE),
+        )
+
+    @staticmethod
+    def _check_axis_move(
+        cur_vec: tuple[float, float], anchor_vec: tuple[float, float]
+    ) -> tuple[bool, tuple[float, float]]:
+        if cur_vec == (0.0, 0.0):
+            # Return inside deadzone quietly resets anchor without counting rim wobble as activity
+            return False, (0.0, 0.0)
+        if math.hypot(cur_vec[0] - anchor_vec[0], cur_vec[1] - anchor_vec[1]) >= XINPUT_STICK_MOVE_DELTA:
+            return True, cur_vec
+        return False, anchor_vec
+
+    @staticmethod
+    def _check_trigger_move(cur_val: int, anchor_val: int) -> tuple[bool, int]:
+        if cur_val == 0:
+            return False, 0
+        if abs(cur_val - anchor_val) >= XINPUT_TRIGGER_MOVE_DELTA:
+            return True, cur_val
+        return False, anchor_val
+
+    def _apply_snapshot(self, slot: int, snap: Optional[ControllerSnapshot]) -> bool:
+        if snap is None:
+            self._slots.pop(slot, None)
+            return False
+
+        anchor = self._slots.get(slot)
+        if anchor is None:
+            # First observation of a newly connected slot sets baseline only (untouched/stuck connect = idle)
+            self._slots[slot] = self._make_anchor(snap)
+            return False
+
+        active = False
+        if snap.buttons != anchor.buttons:
+            active = True
+            anchor.buttons = snap.buttons
+
+        lt_act, anchor.lt = self._check_trigger_move(_normalize_trigger(snap.left_trigger), anchor.lt)
+        rt_act, anchor.rt = self._check_trigger_move(_normalize_trigger(snap.right_trigger), anchor.rt)
+        ls_act, anchor.l_stick = self._check_axis_move(
+            _normalize_stick(snap.lx, snap.ly, XINPUT_GAMEPAD_LEFT_THUMB_DEADZONE), anchor.l_stick
+        )
+        rs_act, anchor.r_stick = self._check_axis_move(
+            _normalize_stick(snap.rx, snap.ry, XINPUT_GAMEPAD_RIGHT_THUMB_DEADZONE), anchor.r_stick
+        )
+        return active or lt_act or rt_act or ls_act or rs_act
+
+    def poll(self, now_mono: float) -> bool:
+        """Poll connected controller slots (and probe empty slots only every few seconds)."""
+        scan_empty = (now_mono - self._last_empty_scan_mono) >= self._empty_rescan_sec
+        if scan_empty:
+            self._last_empty_scan_mono = now_mono
+            slots_to_check = range(XINPUT_MAX_USERS)
+        else:
+            slots_to_check = tuple(self._slots.keys())
+
+        any_active = False
+        for slot in slots_to_check:
+            snap = self._read_slot_fn(slot)
+            if self._apply_snapshot(slot, snap):
+                any_active = True
+
+        if any_active:
+            self.last_activity_mono = now_mono
+        return any_active
+
+    def effective_idle_seconds(self, kb_mouse_idle_sec: float, now_mono: float) -> float:
+        """Return idle time from max(Windows last input, controller last activity)."""
+        if self.last_activity_mono is None:
+            return kb_mouse_idle_sec
+        ctrl_idle = max(0.0, now_mono - self.last_activity_mono)
+        return min(kb_mouse_idle_sec, ctrl_idle)
 
 
 def read_display_required() -> tuple[bool, int, bool]:
@@ -541,10 +798,15 @@ class UsageTracker:
         clock_fn: Optional[Callable[[], tuple[float, float]]] = None,
         enable_file_log: bool = True,
         enforce_single_tracker_lock: bool = True,
+        controller_monitor: Optional[XInputMonitor] = None,
+        desktop_visible_fn: Optional[Callable[[], bool]] = None,
     ) -> None:
         self.db_path = Path(db_path) if db_path is not None else (get_data_dir() / "usage.db")
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._clock_fn = clock_fn or (lambda: (time.monotonic(), time.time()))
+        self._desktop_visible_fn: Callable[[], bool] = (
+            desktop_visible_fn or can_see_active_input_desktop
+        )
         self._enforce_lock = enforce_single_tracker_lock
         self._tracker_lock: Optional[_SingleTrackerLock] = None
         if enforce_single_tracker_lock:
@@ -565,8 +827,10 @@ class UsageTracker:
         self._display_name_cache: dict[str, str] = {}
         self._smtc_reader: Optional[InProcessSmtcReader] = None
         self._power_watcher: Optional[_DisplayPowerWatcher] = None
+        self._controller_monitor: XInputMonitor = controller_monitor or XInputMonitor()
         self._logged_disp_ok = False
         self._logged_disp_err = False
+        self._logged_hidden_desktop = False
 
         now_mono, now_wall = self._clock_fn()
         self._span_id: Optional[int] = None
@@ -768,8 +1032,16 @@ class UsageTracker:
             self._display_name_cache[cache_key] = display_name
         return exe_name, display_name
 
+    @staticmethod
+    def _lookup_process_exe_by_pid(pid: int) -> Optional[str]:
+        """Look up an executable filename by PID via NtQuerySystemInformation (no admin needed)."""
+        if pid <= 0:
+            return None
+        proc_names = query_system_process_names()
+        return proc_names.get(pid) or None
+
     def _get_foreground_app_info(self) -> tuple[Optional[str], Optional[str], bool]:
-        """Return (exe_name, display_name, minimized); protected apps -> ('Unknown', 'Unknown', min)."""
+        """Return (exe_name, display_name, minimized); falls back to telemetry process list before 'Unknown'."""
         hwnd = user32.GetForegroundWindow()
         if not hwnd:
             return None, None, False
@@ -781,16 +1053,21 @@ class UsageTracker:
             return "Unknown", "Unknown", minimized
 
         target_pid = pid.value
+        exe_name: Optional[str] = None
+        proc: Optional[psutil.Process] = None
         try:
             proc = psutil.Process(target_pid)
             exe_name = proc.name()
         except psutil.AccessDenied:
+            exe_name = self._lookup_process_exe_by_pid(target_pid)
+            if exe_name:
+                ex, disp = self.resolve_app_identity(target_pid, exe_name, "")
+                return ex, disp, minimized
             return "Unknown", "Unknown", minimized
         except (psutil.NoSuchProcess, psutil.ZombieProcess):
             return None, None, minimized
 
-        if exe_name.lower() == "applicationframehost.exe":
-            resolved = False
+        if exe_name and exe_name.lower() == "applicationframehost.exe":
             for child_pid in _resolve_uwp_child_pids(hwnd, target_pid):
                 try:
                     cproc = psutil.Process(child_pid)
@@ -800,19 +1077,26 @@ class UsageTracker:
                         ex, disp = self.resolve_app_identity(child_pid, cname, cpath)
                         return ex, disp, minimized
                 except psutil.AccessDenied:
-                    return "Unknown", "Unknown", minimized
+                    child_fb = self._lookup_process_exe_by_pid(child_pid)
+                    if child_fb and child_fb.lower() != "applicationframehost.exe":
+                        ex, disp = self.resolve_app_identity(child_pid, child_fb, "")
+                        return ex, disp, minimized
+                    continue
                 except (psutil.NoSuchProcess, psutil.ZombieProcess):
                     continue
-            if not resolved:
-                return "Unknown", "Unknown", minimized
-
-        try:
-            exe_path = proc.exe()
-        except psutil.AccessDenied:
             return "Unknown", "Unknown", minimized
+
+        exe_path = ""
+        try:
+            exe_path = proc.exe() if proc is not None else ""
+        except psutil.AccessDenied:
+            if not exe_name:
+                exe_name = self._lookup_process_exe_by_pid(target_pid)
         except (psutil.NoSuchProcess, psutil.ZombieProcess):
             return None, None, minimized
 
+        if not exe_name:
+            exe_name = self._lookup_process_exe_by_pid(target_pid)
         if not exe_name:
             return "Unknown", "Unknown", minimized
 
@@ -1097,9 +1381,27 @@ class UsageTracker:
         fg_minimized: bool,
         smtc_sessions: tuple[tuple[str, str], ...],
         slept_override: Optional[bool] = None,
+        desktop_visible: bool = True,
     ) -> dict[str, Any]:
         """Advance tracker state machine by one sample tick."""
         with self._lock:
+            if not desktop_visible:
+                # Tracker cannot see active input desktop: record nothing (no active, video, apps, uptime, or span)
+                if self._span_id is not None:
+                    self._flush_locked(now_mono=now_mono, now_wall=now_wall)
+                    self._close_span_locked(int(now_wall), "hidden_desktop")
+                self._prev_mono = now_mono
+                self._prev_wall = now_wall
+                self._prev_idle_sec = idle_sec
+                self._idle_anchor_mono = now_mono
+                self._idle_anchor_wall = now_wall
+                self._rolled_back_for_stretch = False
+                self._last_was_video = False
+                self._carry_mono = 0.0
+                self._cursor_end_sec = None
+                self._last_counted_mono = None
+                return {"state": "hidden_desktop", "session_type": None, "rolled_back": 0}
+
             if self._span_id is None:
                 self._open_span_locked(now_wall)
 
@@ -1311,19 +1613,60 @@ class UsageTracker:
 
         now_mono, now_wall = self._clock_fn()
         with self._lock:
-            self._open_span_locked(now_wall)
+            visible0 = self._desktop_visible_fn()
+            if visible0:
+                self._open_span_locked(now_wall)
+            else:
+                self._logger.warning("Tracker cannot see active input desktop; recording paused.")
+                self._logged_hidden_desktop = True
             self._prev_mono = now_mono
             self._prev_wall = now_wall
-            idle0 = get_idle_seconds()
+            idle0 = (
+                self._controller_monitor.effective_idle_seconds(get_idle_seconds(), now_mono)
+                if visible0
+                else 0.0
+            )
             self._idle_anchor_mono = now_mono - idle0
             self._idle_anchor_wall = now_wall - idle0
             self._prev_idle_sec = idle0
 
-        while not self._stop_event.wait(1.0):
+        last_sample_mono = now_mono
+        while not self._stop_event.wait(XINPUT_POLL_INTERVAL_SECONDS):
             now_mono, now_wall = self._clock_fn()
+            desktop_visible = self._desktop_visible_fn()
+            if not desktop_visible:
+                if not self._logged_hidden_desktop:
+                    self._logger.warning("Tracker cannot see active input desktop; recording paused.")
+                    self._logged_hidden_desktop = True
+                if (now_mono - last_sample_mono) >= 1.0:
+                    last_sample_mono = now_mono
+                    self.process_sample(
+                        now_mono=now_mono,
+                        now_wall=now_wall,
+                        idle_sec=0.0,
+                        locked=True,
+                        screen_off=False,
+                        display_required=False,
+                        fg_exe=None,
+                        fg_display=None,
+                        fg_minimized=False,
+                        smtc_sessions=(),
+                        desktop_visible=False,
+                    )
+                continue
+            self._logged_hidden_desktop = False
+
             locked = is_workstation_locked()
-            idle_sec = get_idle_seconds()
             screen_off = self._power_watcher.screen_off if self._power_watcher else False
+            if not locked and not screen_off:
+                self._controller_monitor.poll(now_mono)
+
+            if (now_mono - last_sample_mono) < 1.0:
+                continue
+            last_sample_mono = now_mono
+
+            kb_idle_sec = get_idle_seconds()
+            idle_sec = self._controller_monitor.effective_idle_seconds(kb_idle_sec, now_mono)
             pwr_sleep = self._power_watcher.pop_sleep_event() if self._power_watcher else False
 
             disp_ok, disp_rc, disp_req = read_display_required()
@@ -1448,6 +1791,582 @@ class UsageTracker:
             "daily_active_sec": float(daily_row[0]) if daily_row else 0.0,
         }
 
+    def _get_upgrade_meta_locked(self) -> tuple[Optional[str], Optional[int]]:
+        rows = dict(
+            self._conn.execute(
+                "SELECT key, value FROM schema_meta WHERE key IN ('phase3a2_upgrade_day', 'phase3a2_upgraded_at')"
+            ).fetchall()
+        )
+        u_day = rows.get("phase3a2_upgrade_day")
+        u_ts_raw = rows.get("phase3a2_upgraded_at")
+        u_ts = int(u_ts_raw) if u_ts_raw and u_ts_raw.isdigit() else None
+        return u_day, u_ts
+
+    def _classify_day_state(
+        self,
+        *,
+        d_str: str,
+        today_str: str,
+        upgrade_day: Optional[str],
+        daily_row: Optional[tuple[float, float, str, bool]],
+        session_total_sec: int,
+    ) -> dict[str, Any]:
+        tracked = (daily_row is not None) or (session_total_sec > 0)
+        is_today = d_str == today_str
+        active_sec = float(daily_row[0]) if daily_row else float(session_total_sec)
+        uptime_sec = float(daily_row[1]) if daily_row else float(session_total_sec)
+        quality = str(daily_row[2] or "") if daily_row else ""
+        hourly_partial = bool(daily_row[3]) if daily_row else False
+
+        at_least = bool(tracked and (not is_today) and quality == "at_least")
+        is_pre_upgrade = bool(
+            tracked
+            and (session_total_sec == 0)
+            and (
+                (upgrade_day is not None and d_str < upgrade_day)
+                or (hourly_partial and quality != "partial")
+            )
+        )
+        is_partial = bool(
+            tracked
+            and (not is_today)
+            and (not at_least)
+            and (not is_pre_upgrade)
+            and (hourly_partial or quality == "partial")
+        )
+        has_hourly = bool(tracked and (not is_pre_upgrade) and (session_total_sec > 0 or not hourly_partial))
+        video_recorded = bool(tracked and (not is_pre_upgrade))
+
+        if not tracked:
+            status_label = "No data"
+        elif is_today:
+            status_label = "In progress"
+        elif at_least:
+            status_label = "At least"
+        elif is_partial:
+            status_label = "Partial"
+        else:
+            status_label = ""
+
+        return {
+            "tracked": tracked,
+            "is_today": is_today,
+            "at_least": at_least,
+            "partial": is_partial,
+            "is_pre_upgrade": is_pre_upgrade,
+            "has_hourly": has_hourly,
+            "hourly_partial": hourly_partial,
+            "video_recorded": video_recorded,
+            "status_label": status_label,
+            "active_seconds": int(round(active_sec)) if tracked else 0,
+            "uptime_seconds": int(round(uptime_sec)) if tracked else 0,
+        }
+
+    def get_recorded_dates(self, today_override: Optional[date] = None) -> list[str]:
+        """Return sorted list of all recorded calendar dates (ISO YYYY-MM-DD)."""
+        today_str = (today_override or date.today()).isoformat()
+        with self._lock:
+            self._flush_locked()
+            dates = {
+                row[0]
+                for row in self._conn.execute(
+                    """
+                    SELECT date FROM daily_usage WHERE active_seconds > 0 OR uptime_seconds > 0
+                    UNION
+                    SELECT DISTINCT date FROM usage_sessions
+                    """
+                ).fetchall()
+                if row[0] and row[0] <= today_str
+            }
+        return sorted(dates)
+
+    def _read_day_apps_locked(self, d_str: str, video_recorded: bool) -> list[dict[str, Any]]:
+        """Read normalized per-app durations for one day without altering stored app_usage sums."""
+        app_map: dict[str, dict[str, Any]] = {}
+        for exe_name, display_name, secs in self._conn.execute(
+            "SELECT exe_name, display_name, seconds FROM app_usage WHERE date = ?",
+            (d_str,),
+        ).fetchall():
+            norm_exe = "LaptopManager.exe" if exe_name.lower() == "main.py" else exe_name
+            resolved = (
+                "Laptop Manager"
+                if norm_exe == "LaptopManager.exe"
+                else KNOWN_APP_NAMES.get(norm_exe.lower(), display_name)
+            )
+            if norm_exe in app_map:
+                app_map[norm_exe]["seconds"] += float(secs)
+            else:
+                app_map[norm_exe] = {"exe": norm_exe, "name": resolved, "seconds": float(secs)}
+
+        video_by_exe: dict[str, int] = {}
+        if video_recorded:
+            for exe_name, dur in self._conn.execute(
+                """
+                SELECT exe_name, COALESCE(SUM(duration_sec), 0)
+                FROM usage_sessions
+                WHERE date = ? AND session_type = 'video'
+                GROUP BY exe_name
+                """,
+                (d_str,),
+            ).fetchall():
+                norm_exe = "LaptopManager.exe" if exe_name.lower() == "main.py" else exe_name
+                video_by_exe[norm_exe] = video_by_exe.get(norm_exe, 0) + int(dur)
+
+        raw_list = [
+            {
+                "exe": item["exe"],
+                "name": item["name"],
+                "seconds": int(round(item["seconds"])),
+                "minutes": round(item["seconds"] / 60.0, 1),
+                "video_seconds": video_by_exe.get(item["exe"], 0) if video_recorded else None,
+            }
+            for item in app_map.values()
+            if item["seconds"] >= 1.0
+        ]
+        raw_list.sort(key=lambda r: r["seconds"], reverse=True)
+        total_app_sec = sum(r["seconds"] for r in raw_list)
+        for item in raw_list:
+            item["share_pct"] = round((item["seconds"] / total_app_sec) * 100.0, 1) if total_app_sec > 0 else 0.0
+        return raw_list
+
+    def get_day_view(
+        self, day: date | str, today_override: Optional[date] = None
+    ) -> dict[str, Any]:
+        """Return full Day view breakdown: total, video portion, 24h bins, and all apps."""
+        d_obj = day if isinstance(day, date) else date.fromisoformat(day)
+        d_str = d_obj.isoformat()
+        today = today_override or date.today()
+        today_str = today.isoformat()
+
+        with self._lock:
+            self._flush_locked()
+            upgrade_day, upgrade_ts = self._get_upgrade_meta_locked()
+            daily_row = self._conn.execute(
+                """
+                SELECT active_seconds, uptime_seconds, COALESCE(quality, ''), COALESCE(hourly_partial, 0)
+                FROM daily_usage WHERE date = ?
+                """,
+                (d_str,),
+            ).fetchone()
+            daily_tuple = (
+                (float(daily_row[0]), float(daily_row[1]), str(daily_row[2] or ""), bool(daily_row[3]))
+                if daily_row is not None
+                else None
+            )
+
+            sess_type_rows = dict(
+                self._conn.execute(
+                    """
+                    SELECT session_type, COALESCE(SUM(duration_sec), 0)
+                    FROM usage_sessions WHERE date = ? GROUP BY session_type
+                    """,
+                    (d_str,),
+                ).fetchall()
+            )
+            sess_active_sec = int(sess_type_rows.get("active", 0))
+            sess_video_sec = int(sess_type_rows.get("video", 0))
+            sess_total_sec = sess_active_sec + sess_video_sec
+
+            cls = self._classify_day_state(
+                d_str=d_str,
+                today_str=today_str,
+                upgrade_day=upgrade_day,
+                daily_row=daily_tuple,
+                session_total_sec=sess_total_sec,
+            )
+
+            hourly_rows: dict[int, tuple[int, int]] = {}
+            if cls["has_hourly"]:
+                for hr, s_type, dur in self._conn.execute(
+                    """
+                    SELECT hour, session_type, COALESCE(SUM(duration_sec), 0)
+                    FROM usage_sessions WHERE date = ?
+                    GROUP BY hour, session_type
+                    """,
+                    (d_str,),
+                ).fetchall():
+                    h_i = int(hr)
+                    prev_a, prev_v = hourly_rows.get(h_i, (0, 0))
+                    if s_type == "video":
+                        hourly_rows[h_i] = (prev_a, prev_v + int(dur))
+                    else:
+                        hourly_rows[h_i] = (prev_a + int(dur), prev_v)
+
+            apps = self._read_day_apps_locked(d_str, cls["video_recorded"]) if cls["tracked"] else []
+
+        hours = [
+            {
+                "hour": h,
+                "label": f"{h:02d}:00",
+                "short_label": f"{h:02d}",
+                "active_seconds": hourly_rows.get(h, (0, 0))[0],
+                "video_seconds": hourly_rows.get(h, (0, 0))[1],
+                "total_seconds": hourly_rows.get(h, (0, 0))[0] + hourly_rows.get(h, (0, 0))[1],
+            }
+            for h in range(24)
+        ]
+
+        upgrade_time_label = (
+            datetime.fromtimestamp(upgrade_ts).strftime("%H:%M") if upgrade_ts else None
+        )
+        hourly_note = ""
+        if cls["tracked"] and not cls["has_hourly"]:
+            hourly_note = "Hourly detail not recorded"
+        elif cls["tracked"] and cls["partial"] and cls["hourly_partial"]:
+            hourly_note = (
+                f"Partial: hourly detail recorded after upgrade ({upgrade_time_label}) only"
+                if upgrade_time_label and d_str == upgrade_day
+                else "Partial: only part of this day was recorded"
+            )
+
+        video_note = ""
+        if cls["tracked"]:
+            if not cls["video_recorded"]:
+                video_note = "Not recorded"
+            elif cls["partial"] and cls["hourly_partial"]:
+                video_note = (
+                    f"{sess_video_sec}s after upgrade (earlier not recorded)"
+                    if sess_video_sec < 60
+                    else f"{round(sess_video_sec / 60.0, 1)}m after upgrade (earlier not recorded)"
+                )
+
+        app_sum_sec = sum(a["seconds"] for a in apps)
+        return {
+            "date": d_str,
+            "full_label": d_obj.strftime("%a, %b %d, %Y") + (" (Today)" if cls["is_today"] else ""),
+            "short_label": "Today" if cls["is_today"] else d_obj.strftime("%a, %b %d"),
+            **cls,
+            "total_seconds": cls["active_seconds"],
+            "app_sum_seconds": app_sum_sec,
+            "post_upgrade_seconds": sess_total_sec,
+            "video_seconds": sess_video_sec if cls["video_recorded"] else None,
+            "active_only_seconds": sess_active_sec if cls["video_recorded"] else None,
+            "hourly_note": hourly_note,
+            "video_note": video_note,
+            "hours": hours if cls["has_hourly"] else [],
+            "apps": apps,
+        }
+
+    def _build_week_window_locked(
+        self, week_start: date, today: date, upgrade_day: Optional[str]
+    ) -> dict[str, Any]:
+        today_str = today.isoformat()
+        week_end = week_start + timedelta(days=6)
+        w_start_s = week_start.isoformat()
+        w_end_s = week_end.isoformat()
+
+        daily_map = {
+            row[0]: (float(row[1]), float(row[2]), str(row[3] or ""), bool(row[4]))
+            for row in self._conn.execute(
+                """
+                SELECT date, active_seconds, uptime_seconds,
+                       COALESCE(quality, ''), COALESCE(hourly_partial, 0)
+                FROM daily_usage WHERE date >= ? AND date <= ?
+                """,
+                (w_start_s, w_end_s),
+            ).fetchall()
+        }
+        session_map: dict[str, tuple[int, int]] = {}
+        for d_s, s_type, dur in self._conn.execute(
+            """
+            SELECT date, session_type, COALESCE(SUM(duration_sec), 0)
+            FROM usage_sessions WHERE date >= ? AND date <= ?
+            GROUP BY date, session_type
+            """,
+            (w_start_s, w_end_s),
+        ).fetchall():
+            pa, pv = session_map.get(d_s, (0, 0))
+            if s_type == "video":
+                session_map[d_s] = (pa, pv + int(dur))
+            else:
+                session_map[d_s] = (pa + int(dur), pv)
+
+        days: list[dict[str, Any]] = []
+        for offset in range(7):
+            d = week_start + timedelta(days=offset)
+            d_s = d.isoformat()
+            is_future = d > today
+            sa, sv = session_map.get(d_s, (0, 0))
+            cls = self._classify_day_state(
+                d_str=d_s,
+                today_str=today_str,
+                upgrade_day=upgrade_day,
+                daily_row=daily_map.get(d_s),
+                session_total_sec=sa + sv,
+            )
+            days.append(
+                {
+                    "date": d_s,
+                    "day": "Today" if cls["is_today"] else d.strftime("%a"),
+                    "full_label": d.strftime("%a, %b %d") + (" (Today)" if cls["is_today"] else ""),
+                    "is_future": is_future,
+                    **cls,
+                    "active_minutes": round(cls["active_seconds"] / 60.0, 1),
+                    "uptime_minutes": round(cls["uptime_seconds"] / 60.0, 1),
+                    "video_seconds": sv if cls["video_recorded"] else None,
+                    "active_only_seconds": sa if cls["video_recorded"] else None,
+                }
+            )
+
+        tracked_days = [d for d in days if d["tracked"]]
+        completed_days = [d for d in tracked_days if not d["is_today"]]
+        total_sec = sum(d["active_seconds"] for d in tracked_days)
+        completed_avg_sec = (
+            sum(d["active_seconds"] for d in completed_days) / len(completed_days)
+            if completed_days
+            else None
+        )
+        tracked_avg_sec = total_sec / len(tracked_days) if tracked_days else None
+
+        app_agg: dict[str, dict[str, Any]] = {}
+        for exe_name, display_name, secs in self._conn.execute(
+            "SELECT exe_name, display_name, seconds FROM app_usage WHERE date >= ? AND date <= ?",
+            (w_start_s, min(w_end_s, today_str)),
+        ).fetchall():
+            norm_exe = "LaptopManager.exe" if exe_name.lower() == "main.py" else exe_name
+            resolved = (
+                "Laptop Manager"
+                if norm_exe == "LaptopManager.exe"
+                else KNOWN_APP_NAMES.get(norm_exe.lower(), display_name)
+            )
+            if norm_exe in app_agg:
+                app_agg[norm_exe]["seconds"] += float(secs)
+            else:
+                app_agg[norm_exe] = {"exe": norm_exe, "name": resolved, "seconds": float(secs)}
+
+        apps_sorted = sorted(app_agg.values(), key=lambda x: x["seconds"], reverse=True)
+        app_sum = sum(int(round(a["seconds"])) for a in apps_sorted if a["seconds"] >= 1.0)
+        top_apps = [
+            {
+                "exe": a["exe"],
+                "name": a["name"],
+                "seconds": int(round(a["seconds"])),
+                "minutes": round(a["seconds"] / 60.0, 1),
+                "share_pct": round((int(round(a["seconds"])) / app_sum) * 100.0, 1) if app_sum > 0 else 0.0,
+            }
+            for a in apps_sorted
+            if a["seconds"] >= 1.0
+        ]
+
+        label = f"{week_start.strftime('%b %d')} – {week_end.strftime('%b %d, %Y')}"
+        return {
+            "start_date": w_start_s,
+            "end_date": w_end_s,
+            "label": label,
+            "days": days,
+            "tracked_days_count": len(tracked_days),
+            "completed_days_count": len(completed_days),
+            "total_seconds": total_sec,
+            "completed_avg_seconds": int(round(completed_avg_sec)) if completed_avg_sec is not None else None,
+            "tracked_avg_seconds": int(round(tracked_avg_sec)) if tracked_avg_sec is not None else None,
+            "has_at_least": any(d["at_least"] for d in tracked_days),
+            "completed_has_at_least": any(d["at_least"] for d in completed_days),
+            "has_partial": any(d["partial"] for d in tracked_days),
+            "top_apps": top_apps,
+        }
+
+    def get_week_view(
+        self, week_offset: int = 0, today_override: Optional[date] = None
+    ) -> dict[str, Any]:
+        """Return calendar-week (Mon-Sun) Digital Wellbeing data with guarded previous-week comparison."""
+        offset_clamped = min(0, int(week_offset))
+        today = today_override or date.today()
+        cur_monday = today - timedelta(days=today.weekday()) + timedelta(weeks=offset_clamped)
+        prev_monday = cur_monday - timedelta(weeks=1)
+
+        with self._lock:
+            self._flush_locked()
+            upgrade_day, _ = self._get_upgrade_meta_locked()
+            cur = self._build_week_window_locked(cur_monday, today, upgrade_day)
+            prev = self._build_week_window_locked(prev_monday, today, upgrade_day)
+            min_date_row = self._conn.execute("SELECT MIN(date) FROM daily_usage").fetchone()
+            min_date = min_date_row[0] if min_date_row and min_date_row[0] else None
+
+        can_go_prev = bool(min_date and min_date < cur["start_date"])
+        can_go_next = offset_clamped < 0
+
+        cur_n = cur["tracked_days_count"]
+        prev_n = prev["tracked_days_count"]
+        if cur_n > 0 and prev_n > 0:
+            if cur["has_at_least"] or prev["has_at_least"]:
+                if cur["has_at_least"] and prev["has_at_least"]:
+                    why = "Both weeks contain 'At least' days"
+                elif prev["has_at_least"]:
+                    why = "Previous week contains 'At least' days"
+                else:
+                    why = "Current week contains 'At least' days"
+                day_counts = (
+                    f"This week: {cur_n} tracked day{'s' if cur_n != 1 else ''} · "
+                    f"Prev week: {prev_n} tracked day{'s' if prev_n != 1 else ''}"
+                )
+                comparison = {
+                    "available": False,
+                    "not_comparable": True,
+                    "label": "Not comparable",
+                    "cur_tracked_days": cur_n,
+                    "prev_tracked_days": prev_n,
+                    "reason": f"{why} ({day_counts})",
+                }
+            else:
+                # Prefer completed-day daily averages when both weeks have completed days; otherwise tracked avg
+                use_completed = cur["completed_days_count"] > 0 and prev["completed_days_count"] > 0
+                if use_completed:
+                    cur_base = float(cur["completed_avg_seconds"] or 0)
+                    prev_base = float(prev["completed_avg_seconds"] or 0)
+                    basis = "completed daily avg"
+                    cur_basis_days = cur["completed_days_count"]
+                    prev_basis_days = prev["completed_days_count"]
+                else:
+                    cur_base = float(cur["tracked_avg_seconds"] or 0)
+                    prev_base = float(prev["tracked_avg_seconds"] or 0)
+                    basis = "tracked daily avg"
+                    cur_basis_days = cur_n
+                    prev_basis_days = prev_n
+
+                delta_sec = int(round(cur_base - prev_base))
+                delta_pct = round(((cur_base - prev_base) / prev_base) * 100.0, 1) if prev_base > 0 else None
+                comparison = {
+                    "available": True,
+                    "not_comparable": False,
+                    "basis": basis,
+                    "cur_tracked_days": cur_n,
+                    "prev_tracked_days": prev_n,
+                    "cur_basis_days": cur_basis_days,
+                    "prev_basis_days": prev_basis_days,
+                    "cur_avg_seconds": int(round(cur_base)),
+                    "prev_avg_seconds": int(round(prev_base)),
+                    "delta_avg_seconds": delta_sec,
+                    "delta_pct": delta_pct,
+                    "prev_total_seconds": prev["total_seconds"],
+                    "note": f"This week: {cur_n} tracked day{'s' if cur_n != 1 else ''} · Prev week: {prev_n} tracked day{'s' if prev_n != 1 else ''}",
+                }
+        else:
+            reason = (
+                "Previous week has no tracked data"
+                if cur_n > 0
+                else "Selected week has no tracked data"
+            )
+            comparison = {
+                "available": False,
+                "not_comparable": False,
+                "cur_tracked_days": cur_n,
+                "prev_tracked_days": prev_n,
+                "reason": reason,
+            }
+
+        return {
+            "week_offset": offset_clamped,
+            "can_go_prev": can_go_prev,
+            "can_go_next": can_go_next,
+            **cur,
+            "comparison": comparison,
+        }
+
+    def get_app_history(
+        self, exe_name: str, today_override: Optional[date] = None
+    ) -> dict[str, Any]:
+        """Return per-day recorded history for a single application executable."""
+        target = "LaptopManager.exe" if exe_name.lower() == "main.py" else exe_name
+        today = today_override or date.today()
+        today_str = today.isoformat()
+
+        with self._lock:
+            self._flush_locked()
+            upgrade_day, _ = self._get_upgrade_meta_locked()
+            if target == "LaptopManager.exe":
+                raw_rows = self._conn.execute(
+                    """
+                    SELECT date, display_name, seconds
+                    FROM app_usage WHERE LOWER(exe_name) IN ('laptopmanager.exe', 'main.py')
+                    ORDER BY date DESC
+                    """
+                ).fetchall()
+            else:
+                raw_rows = self._conn.execute(
+                    """
+                    SELECT date, display_name, seconds
+                    FROM app_usage WHERE LOWER(exe_name) = ?
+                    ORDER BY date DESC
+                    """,
+                    (target.lower(),),
+                ).fetchall()
+
+            by_date_app: dict[str, tuple[str, float]] = {}
+            for d_s, disp, secs in raw_rows:
+                prev_disp, prev_secs = by_date_app.get(d_s, (disp, 0.0))
+                by_date_app[d_s] = (disp or prev_disp, prev_secs + float(secs))
+
+            daily_rows = {
+                row[0]: (float(row[1]), float(row[2]), str(row[3] or ""), bool(row[4]))
+                for row in self._conn.execute(
+                    "SELECT date, active_seconds, uptime_seconds, COALESCE(quality, ''), COALESCE(hourly_partial, 0) FROM daily_usage"
+                ).fetchall()
+            }
+            sess_totals: dict[str, tuple[int, int]] = {}
+            for d_s, s_type, dur in self._conn.execute(
+                """
+                SELECT date, session_type, COALESCE(SUM(duration_sec), 0)
+                FROM usage_sessions WHERE LOWER(exe_name) = ?
+                GROUP BY date, session_type
+                """,
+                (target.lower(),),
+            ).fetchall():
+                pa, pv = sess_totals.get(d_s, (0, 0))
+                if s_type == "video":
+                    sess_totals[d_s] = (pa, pv + int(dur))
+                else:
+                    sess_totals[d_s] = (pa + int(dur), pv)
+
+            day_sess_all = dict(
+                self._conn.execute(
+                    "SELECT date, COALESCE(SUM(duration_sec), 0) FROM usage_sessions GROUP BY date"
+                ).fetchall()
+            )
+
+        history: list[dict[str, Any]] = []
+        resolved_display = (
+            "Laptop Manager"
+            if target == "LaptopManager.exe"
+            else KNOWN_APP_NAMES.get(target.lower(), target)
+        )
+        for d_s in sorted(by_date_app.keys(), reverse=True):
+            disp, secs = by_date_app[d_s]
+            if target != "LaptopManager.exe" and disp:
+                resolved_display = KNOWN_APP_NAMES.get(target.lower(), disp)
+            cls = self._classify_day_state(
+                d_str=d_s,
+                today_str=today_str,
+                upgrade_day=upgrade_day,
+                daily_row=daily_rows.get(d_s),
+                session_total_sec=int(day_sess_all.get(d_s, 0)),
+            )
+            _, app_vid_sec = sess_totals.get(d_s, (0, 0))
+            d_obj = date.fromisoformat(d_s)
+            history.append(
+                {
+                    "date": d_s,
+                    "day_short": "Today" if cls["is_today"] else d_obj.strftime("%a"),
+                    "full_label": d_obj.strftime("%a, %b %d, %Y") + (" (Today)" if cls["is_today"] else ""),
+                    "seconds": int(round(secs)),
+                    "minutes": round(secs / 60.0, 1),
+                    "video_seconds": app_vid_sec if cls["video_recorded"] else None,
+                    "status_label": cls["status_label"],
+                    "at_least": cls["at_least"],
+                    "partial": cls["partial"],
+                    "is_today": cls["is_today"],
+                }
+            )
+
+        total_sec = sum(item["seconds"] for item in history)
+        return {
+            "exe": target,
+            "name": resolved_display,
+            "total_seconds": total_sec,
+            "days_used": len(history),
+            "has_at_least": any(h["at_least"] for h in history),
+            "history": history,
+        }
+
     def get_usage_snapshot(
         self, top_n: int = 6, today_override: Optional[date] = None
     ) -> dict[str, Any]:
@@ -1458,6 +2377,7 @@ class UsageTracker:
 
         with self._lock:
             self._flush_locked()
+            upgrade_day, _ = self._get_upgrade_meta_locked()
             daily_rows = {
                 row[0]: (float(row[1]), float(row[2]), str(row[3] or ""), bool(row[4]))
                 for row in self._conn.execute(
@@ -1469,71 +2389,46 @@ class UsageTracker:
                     (start_day.isoformat(), today_str),
                 ).fetchall()
             }
-
-            app_totals: dict[str, dict[str, Any]] = {}
-            for exe_name, display_name, secs in self._conn.execute(
-                "SELECT exe_name, display_name, seconds FROM app_usage WHERE date = ?",
-                (today_str,),
-            ).fetchall():
-                norm_exe = "LaptopManager.exe" if exe_name.lower() == "main.py" else exe_name
-                resolved_name = (
-                    "Laptop Manager"
-                    if norm_exe == "LaptopManager.exe"
-                    else KNOWN_APP_NAMES.get(norm_exe.lower(), display_name)
-                )
-                if norm_exe in app_totals:
-                    app_totals[norm_exe]["seconds"] += float(secs)
-                else:
-                    app_totals[norm_exe] = {
-                        "exe": norm_exe,
-                        "name": resolved_name,
-                        "seconds": float(secs),
-                    }
+            session_map = dict(
+                self._conn.execute(
+                    """
+                    SELECT date, COALESCE(SUM(duration_sec), 0)
+                    FROM usage_sessions WHERE date >= ? AND date <= ?
+                    GROUP BY date
+                    """,
+                    (start_day.isoformat(), today_str),
+                ).fetchall()
+            )
+            app_list_today = self._read_day_apps_locked(today_str, video_recorded=True)
 
         weekly_history: list[dict[str, Any]] = []
         for offset in range(7):
             d = start_day + timedelta(days=offset)
             d_str = d.isoformat()
-            is_today = d == today
-            tracked = d_str in daily_rows
-            active_sec, uptime_sec, quality, hourly_partial = daily_rows.get(
-                d_str, (0.0, 0.0, "", False)
+            cls = self._classify_day_state(
+                d_str=d_str,
+                today_str=today_str,
+                upgrade_day=upgrade_day,
+                daily_row=daily_rows.get(d_str),
+                session_total_sec=int(session_map.get(d_str, 0)),
             )
-            at_least = bool(tracked and not is_today and quality == "at_least")
-            status_label = "In progress" if is_today else ("At least" if at_least else "")
             weekly_history.append(
                 {
                     "date": d_str,
-                    "day": "Today" if is_today else d.strftime("%a"),
-                    "full_label": f"{d.strftime('%a, %b %d')}" + (" (Today)" if is_today else ""),
-                    "is_today": is_today,
-                    "tracked": tracked,
-                    "at_least": at_least,
-                    "hourly_partial": hourly_partial,
-                    "status_label": status_label,
-                    "active_seconds": int(round(active_sec)),
-                    "uptime_seconds": int(round(uptime_sec)),
-                    "active_minutes": round(active_sec / 60.0, 1),
-                    "uptime_minutes": round(uptime_sec / 60.0, 1),
-                    "active_hours": round(active_sec / 3600.0, 1),
-                    "uptime_hours": round(uptime_sec / 3600.0, 1),
+                    "day": "Today" if cls["is_today"] else d.strftime("%a"),
+                    "full_label": f"{d.strftime('%a, %b %d')}" + (" (Today)" if cls["is_today"] else ""),
+                    **cls,
+                    "active_minutes": round(cls["active_seconds"] / 60.0, 1),
+                    "uptime_minutes": round(cls["uptime_seconds"] / 60.0, 1),
+                    "active_hours": round(cls["active_seconds"] / 3600.0, 1),
+                    "uptime_hours": round(cls["uptime_seconds"] / 3600.0, 1),
                 }
             )
 
-        sorted_apps = sorted(app_totals.values(), key=lambda x: x["seconds"], reverse=True)[:top_n]
-        top_apps = [
-            {
-                "exe": item["exe"],
-                "name": item["name"],
-                "seconds": int(round(item["seconds"])),
-                "minutes": round(item["seconds"] / 60.0, 1),
-            }
-            for item in sorted_apps
-            if item["seconds"] >= 1.0
-        ]
-
+        top_apps = app_list_today[:top_n]
         today_active_sec = daily_rows.get(today_str, (0.0, 0.0, "", False))[0]
         live_uptime_min = max(0, int((time.time() - psutil.boot_time()) // 60))
+        recorded_dates = self.get_recorded_dates(today_override=today)
 
         return {
             "idle_threshold_min": int(IDLE_THRESHOLD_SECONDS // 60),
@@ -1542,4 +2437,6 @@ class UsageTracker:
             "screen_time_today_min": round(today_active_sec / 60.0, 1),
             "weekly_history": weekly_history,
             "top_apps": top_apps,
+            "recorded_dates": recorded_dates,
+            "today_date": today_str,
         }

@@ -284,32 +284,100 @@
           </div>
         </div>
 
-        <div class="usage-main-grid">
+        <div class="card usage-toolbar">
+          <div class="usage-mode-switch" role="tablist" aria-label="Usage view mode">
+            <button class="btn-ghost active" id="btn-usage-week" type="button">Week</button>
+            <button class="btn-ghost" id="btn-usage-day" type="button">Day</button>
+          </div>
+          <div id="usage-week-nav" class="usage-nav-group">
+            <button class="btn-ghost btn-xs" id="btn-week-prev" type="button" title="Previous week">&lsaquo; Prev</button>
+            <span class="usage-nav-label" id="usg-week-label">--</span>
+            <button class="btn-ghost btn-xs" id="btn-week-next" type="button" title="Next week">Next &rsaquo;</button>
+          </div>
+          <div id="usage-day-nav" class="usage-nav-group hidden">
+            <button class="btn-ghost btn-xs" id="btn-day-prev" type="button" title="Previous recorded day">&lsaquo; Prev</button>
+            <select id="usg-day-select" class="usage-date-select" aria-label="Select recorded date"></select>
+            <button class="btn-ghost btn-xs" id="btn-day-next" type="button" title="Next recorded day">Next &rsaquo;</button>
+          </div>
+        </div>
+
+        <!-- WEEK VIEW -->
+        <div id="usage-week-panel" class="usage-main-grid">
           <div class="card usage-card-fill">
             <div class="section-head">
               <div>
-                <span class="card-label">Last 7 Days (Ending Today)</span>
+                <span class="card-label" id="week-chart-title">Weekly Screen Time</span>
                 <div class="legend-row legend-mt">
                   <span class="legend-item"><span class="legend-swatch legend-active"></span>Active</span>
+                  <span class="legend-item"><span class="legend-swatch legend-video"></span>Video</span>
                   <span class="legend-item"><span class="legend-swatch legend-uptime"></span>Awake time</span>
                 </div>
               </div>
-              <span class="muted small">5m idle cutoff</span>
+              <span class="muted small">Click bar for day</span>
             </div>
+            <div id="week-meta-strip" class="usage-meta-strip"></div>
             <div id="weekly-bars" class="weekly-bars"></div>
           </div>
 
           <div class="card usage-card-fill">
             <div class="section-head">
-              <span class="card-label">Foreground Apps Today</span>
-              <span class="muted small">Process only</span>
+              <span class="card-label" id="week-apps-title">Top Apps</span>
+              <span class="muted small">Click app for daily history</span>
             </div>
-            <div id="top-apps-list" class="apps-list"></div>
+            <div id="top-apps-list" class="apps-list apps-scroll"></div>
+          </div>
+        </div>
+
+        <!-- DAY VIEW -->
+        <div id="usage-day-panel" class="usage-day-layout hidden">
+          <div class="card day-banner-card">
+            <div class="day-banner-left">
+              <div class="day-banner-title-row">
+                <span class="card-label" id="day-view-date">--</span>
+                <span class="day-status-pill hidden" id="day-status-badge"></span>
+              </div>
+              <div class="muted small" id="day-view-sub"></div>
+            </div>
+            <div class="day-banner-metrics">
+              <div class="day-metric-box">
+                <span class="muted small">Total</span>
+                <strong id="day-total-val">--</strong>
+              </div>
+              <div class="day-metric-box">
+                <span class="muted small">Video portion</span>
+                <strong id="day-video-val">Not recorded</strong>
+              </div>
+            </div>
+          </div>
+
+          <div class="usage-main-grid">
+            <div class="card usage-card-fill">
+              <div class="section-head">
+                <div>
+                  <span class="card-label">24-Hour Activity</span>
+                  <div class="legend-row legend-mt">
+                    <span class="legend-item"><span class="legend-swatch legend-active"></span>Active</span>
+                    <span class="legend-item"><span class="legend-swatch legend-video"></span>Video</span>
+                  </div>
+                </div>
+                <span class="muted small" id="day-hourly-badge">Local time</span>
+              </div>
+              <div id="day-hourly-note" class="usage-note-banner hidden"></div>
+              <div id="day-hourly-chart" class="hourly-bars-wrap"></div>
+            </div>
+
+            <div class="card usage-card-fill">
+              <div class="section-head">
+                <span class="card-label" id="day-apps-title">Apps</span>
+                <span class="muted small" id="day-apps-meta">Click app for daily history</span>
+              </div>
+              <div id="day-apps-list" class="apps-list apps-scroll"></div>
+            </div>
           </div>
         </div>
 
         <div class="privacy-note">
-          Privacy: Only foreground process names and active duration are recorded locally. Window titles, keystrokes, and websites are never collected.
+          Privacy: Only foreground process names and active/video duration are recorded locally. Window titles, keystrokes, and websites are never collected.
         </div>
       </section>
 
@@ -494,6 +562,23 @@
             </svg>
             <span>Move to Recycle Bin</span>
           </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- App Daily History Modal -->
+    <div id="app-history-modal" class="modal-backdrop hidden">
+      <div class="card modal-box">
+        <div class="modal-head">
+          <div>
+            <div class="card-label" id="app-modal-title">App Daily History</div>
+            <div class="muted small" id="app-modal-sub" style="margin-top:3px;"></div>
+          </div>
+          <button class="win-btn" id="btn-close-app-modal" type="button">✕</button>
+        </div>
+        <div id="app-modal-list" class="bin-list"></div>
+        <div class="modal-foot">
+          <button class="btn-ghost" id="btn-ok-app-modal" type="button">Close</button>
         </div>
       </div>
     </div>

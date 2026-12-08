@@ -273,6 +273,18 @@ class LaptopManagerAPI:
         )
         return res
 
+    def get_usage_day(self, date_str: str) -> dict[str, Any]:
+        """Return Day view usage summary, 24-hour breakdown, and all recorded apps for a date."""
+        return self._usage.get_day_view(date_str)
+
+    def get_usage_week(self, week_offset: int = 0) -> dict[str, Any]:
+        """Return calendar Week view usage bars, averages, top apps, and previous-week comparison."""
+        return self._usage.get_week_view(week_offset=int(week_offset))
+
+    def get_app_history(self, exe_name: str) -> dict[str, Any]:
+        """Return per-day usage history for the specified application executable."""
+        return self._usage.get_app_history(exe_name)
+
     def get_cleaner_log(self) -> dict[str, Any]:
         """Return recent lines from cleaner.log for inspection."""
         log_path = self._sandbox_cleaner.log_path if self._sandbox_cleaner else None

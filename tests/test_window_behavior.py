@@ -111,6 +111,14 @@ class WindowAndThemeTests(unittest.TestCase):
         for brand in ("Armoury", "ROG", "ASUS", "TUF"):
             self.assertNotIn(brand, html)
 
+        # Phase 3B review: dark color-scheme + full dark scrollbar styling + shared bar chart grid baselines
+        self.assertIn("color-scheme: dark;", css)
+        self.assertIn("*::-webkit-scrollbar", css)
+        self.assertIn("*::-webkit-scrollbar-track", css)
+        self.assertIn("*::-webkit-scrollbar-thumb", css)
+        self.assertIn("grid-template-rows: 15px minmax(88px, 1fr) 15px 13px;", css)
+        self.assertIn("grid-template-rows: minmax(100px, 1fr) 14px;", css)
+
     def test_top_processes_is_view_only_and_maps_names_up_to_10(self) -> None:
         import os
         from types import SimpleNamespace

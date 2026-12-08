@@ -192,6 +192,64 @@ class _SYSTEM_PROCESS_INFORMATION(ctypes.Structure):
     ]
 
 
+def read_system_process_snapshot(
+    buf: Optional[ctypes.Array[Any]] = None,
+) -> tuple[Optional[list[tuple[int, str, int, int]]], Optional[ctypes.Array[Any]]]:
+    """Read (pid, name, working_set_bytes, cpu_ticks_100ns) via NtQuerySystemInformation without admin."""
+    if ctypes.sizeof(ctypes.c_void_p) != 8:
+        return None, buf
+    size = len(buf) if buf is not None else 262144
+    for _ in range(6):
+        if buf is None or len(buf) < size:
+            buf = (ctypes.c_ubyte * size)()
+        ret = wintypes.ULONG(0)
+        status = ntdll.NtQuerySystemInformation(
+            SystemProcessInformation, buf, size, ctypes.byref(ret)
+        )
+        if (status & 0xFFFFFFFF) == STATUS_INFO_LENGTH_MISMATCH:
+            size = min(64 * MIB, max(size * 2, int(ret.value) + 65536))
+            continue
+        if status != 0:
+            return None, buf
+
+        rows: list[tuple[int, str, int, int]] = []
+        base = ctypes.addressof(buf)
+        struct_sz = ctypes.sizeof(_SYSTEM_PROCESS_INFORMATION)
+        off = 0
+        while off + struct_sz <= size:
+            spi = _SYSTEM_PROCESS_INFORMATION.from_address(base + off)
+            pid = int(spi.UniqueProcessId or 0)
+            name = (
+                spi.ImageName.Buffer[: spi.ImageName.Length // 2]
+                if spi.ImageName.Buffer and spi.ImageName.Length
+                else ""
+            )
+            if pid == 4 and not name:
+                name = "System"
+            priv_bytes = max(0, int(spi.WorkingSetPrivateSize))
+            rows.append(
+                (
+                    pid,
+                    name,
+                    priv_bytes,
+                    int(spi.UserTime + spi.KernelTime),
+                )
+            )
+            if spi.NextEntryOffset == 0:
+                break
+            off += spi.NextEntryOffset
+        return rows, buf
+    return None, buf
+
+
+def query_system_process_names() -> dict[int, str]:
+    """Return {pid: image_name} from NtQuerySystemInformation without admin rights."""
+    rows, _ = read_system_process_snapshot()
+    if not rows:
+        return {}
+    return {pid: name for pid, name, _, _ in rows if pid > 0 and name}
+
+
 def _format_duration_hm(minutes: int) -> str:
     h, m = divmod(max(0, int(minutes)), 60)
     return f"{h}h {m}m" if h > 0 else f"{m}m"
@@ -738,50 +796,8 @@ class TelemetrySampler:
 
     def _query_processes_snapshot(self) -> Optional[list[tuple[int, str, int, int]]]:
         """Read (pid, name, working_set_bytes, cpu_ticks_100ns) in one NtQuerySystemInformation call (~5ms)."""
-        if ctypes.sizeof(ctypes.c_void_p) != 8:
-            return None
-        size = len(self._spi_buf) if self._spi_buf is not None else 262144
-        for _ in range(6):
-            if self._spi_buf is None or len(self._spi_buf) < size:
-                self._spi_buf = (ctypes.c_ubyte * size)()
-            ret = wintypes.ULONG(0)
-            status = ntdll.NtQuerySystemInformation(
-                SystemProcessInformation, self._spi_buf, size, ctypes.byref(ret)
-            )
-            if (status & 0xFFFFFFFF) == STATUS_INFO_LENGTH_MISMATCH:
-                size = min(64 * MIB, max(size * 2, int(ret.value) + 65536))
-                continue
-            if status != 0:
-                return None
-
-            rows: list[tuple[int, str, int, int]] = []
-            base = ctypes.addressof(self._spi_buf)
-            struct_sz = ctypes.sizeof(_SYSTEM_PROCESS_INFORMATION)
-            off = 0
-            while off + struct_sz <= size:
-                spi = _SYSTEM_PROCESS_INFORMATION.from_address(base + off)
-                pid = int(spi.UniqueProcessId or 0)
-                name = (
-                    spi.ImageName.Buffer[: spi.ImageName.Length // 2]
-                    if spi.ImageName.Buffer and spi.ImageName.Length
-                    else ""
-                )
-                if pid == 4 and not name:
-                    name = "System"
-                priv_bytes = max(0, int(spi.WorkingSetPrivateSize))
-                rows.append(
-                    (
-                        pid,
-                        name,
-                        priv_bytes,
-                        int(spi.UserTime + spi.KernelTime),
-                    )
-                )
-                if spi.NextEntryOffset == 0:
-                    break
-                off += spi.NextEntryOffset
-            return rows
-        return None
+        rows, self._spi_buf = read_system_process_snapshot(self._spi_buf)
+        return rows
 
     def _map_process_display_name(self, pid: int, name: str) -> str:
         if pid == self._own_pid:
