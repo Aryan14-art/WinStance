@@ -10,16 +10,16 @@ RUN_KEY_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
 APP_RUN_NAME = "Laptop Manager"
 
 
-def build_startup_command() -> str:
-    """Build the command string used when launching silently at Windows sign-in."""
+def get_packaged_exe_path() -> Path:
+    """Return the path to LaptopManager.exe for startup registration."""
     if getattr(sys, "frozen", False):
-        return f'"{sys.executable}" --minimized'
+        return Path(sys.executable).resolve()
+    return (Path(__file__).resolve().parent.parent / "dist" / "LaptopManager" / "LaptopManager.exe").resolve()
 
-    exe = Path(sys.executable)
-    pythonw = exe.with_name("pythonw.exe")
-    runner = pythonw if pythonw.exists() else exe
-    main_script = Path(__file__).resolve().parent.parent / "main.py"
-    return f'"{runner}" "{main_script}" --minimized'
+
+def build_startup_command() -> str:
+    """Build the command string used when launching silently at Windows sign-in (LaptopManager.exe only)."""
+    return f'"{get_packaged_exe_path()}" --minimized'
 
 
 def is_startup_enabled() -> bool:
@@ -34,6 +34,8 @@ def is_startup_enabled() -> bool:
 
 def set_startup_enabled(enabled: bool) -> tuple[bool, str]:
     """Enable or disable the HKCU Run entry; returns (actual_state, status_note)."""
+    if enabled and not get_packaged_exe_path().exists():
+        return is_startup_enabled(), "LaptopManager.exe is not built yet; build it before enabling Start with Windows."
     try:
         with winreg.CreateKeyEx(
             winreg.HKEY_CURRENT_USER, RUN_KEY_PATH, 0, winreg.KEY_SET_VALUE | winreg.KEY_READ
@@ -41,7 +43,7 @@ def set_startup_enabled(enabled: bool) -> tuple[bool, str]:
             if enabled:
                 cmd = build_startup_command()
                 winreg.SetValueEx(key, APP_RUN_NAME, 0, winreg.REG_SZ, cmd)
-                return True, "Start with Windows enabled (launches silently to system tray)."
+                return True, "Start with Windows enabled (launches LaptopManager.exe silently to tray)."
             try:
                 winreg.DeleteValue(key, APP_RUN_NAME)
             except FileNotFoundError:
@@ -52,7 +54,10 @@ def set_startup_enabled(enabled: bool) -> tuple[bool, str]:
 
 
 def sync_startup_path_if_enabled() -> bool:
-    """If Start with Windows is already enabled, ensure its Run entry points to this executable."""
+    """If Start with Windows is already enabled, ensure its Run entry points to LaptopManager.exe --minimized."""
+    exe_path = get_packaged_exe_path()
+    if not exe_path.exists():
+        return False
     expected = build_startup_command()
     try:
         with winreg.OpenKey(

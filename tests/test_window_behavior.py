@@ -27,47 +27,46 @@ class WindowAndThemeTests(unittest.TestCase):
         self.assertLessEqual(MIN_HEIGHT, 500)
 
     def test_maximize_uses_work_area_and_restore_returns_previous_bounds(self) -> None:
+        import tempfile
+
         telemetry = TelemetrySampler(10)
-        usage = UsageTracker(db_path=Path("data/test_win_tmp.db"), seed_boot_uptime=False)
-        guard = MagicMock()
-        try:
-            rt = AppRuntime(False, guard, telemetry, usage)
-            rt.hwnd = 12345
-            rt.window = MagicMock()
+        with tempfile.TemporaryDirectory() as td:
+            usage = UsageTracker(db_path=Path(td) / "test_win_tmp.db", seed_boot_uptime=False)
+            guard = MagicMock()
+            try:
+                rt = AppRuntime(False, guard, telemetry, usage)
+                rt.hwnd = 12345
+                rt.window = MagicMock()
 
-            # Simulate 1920x1080 monitor with 48px taskbar -> rcWork = (0, 0, 1920, 1032) at 125% (scale=1.25)
-            saved_calls: list[tuple[int, int, int, int]] = []
+                # Simulate 1920x1080 monitor with 48px taskbar -> rcWork = (0, 0, 1920, 1032) at 125% (scale=1.25)
+                saved_calls: list[tuple[int, int, int, int]] = []
 
-            def fake_set_bounds(_hwnd: int, x: int, y: int, w: int, h: int) -> None:
-                saved_calls.append((x, y, w, h))
+                def fake_set_bounds(_hwnd: int, x: int, y: int, w: int, h: int) -> None:
+                    saved_calls.append((x, y, w, h))
 
-            with (
-                patch("main.get_window_bounds_logical", return_value=(120, 80, 780, 540)),
-                patch("main.get_monitor_work_area_physical", return_value=(0, 0, 1920, 1032)),
-                patch("main.get_hwnd_scale", return_value=1.25),
-                patch("main.set_window_bounds_physical", side_effect=fake_set_bounds),
-                patch("main.clamp_window_position", side_effect=lambda x, y, w, h: (x, y)),
-                patch("main.save_settings"),
-            ):
-                # Maximise: must fill rcWork (excluding 48px taskbar), NOT full 1080 height
-                is_max = rt.toggle_maximize()
-                self.assertTrue(is_max)
-                self.assertEqual(saved_calls[-1], (0, 0, 1920, 1032))
+                with (
+                    patch("main.get_window_bounds_logical", return_value=(120, 80, 780, 540)),
+                    patch("main.get_monitor_work_area_physical", return_value=(0, 0, 1920, 1032)),
+                    patch("main.get_hwnd_scale", return_value=1.25),
+                    patch("main.set_window_bounds_physical", side_effect=fake_set_bounds),
+                    patch("main.clamp_window_position", side_effect=lambda x, y, w, h: (x, y)),
+                    patch("main.save_settings"),
+                ):
+                    # Maximise: must fill rcWork (excluding 48px taskbar), NOT full 1080 height
+                    is_max = rt.toggle_maximize()
+                    self.assertTrue(is_max)
+                    self.assertEqual(saved_calls[-1], (0, 0, 1920, 1032))
 
-                # Restore: must return to previous compact size & position scaled by 1.25
-                is_max_after = rt.toggle_maximize()
-                self.assertFalse(is_max_after)
-                self.assertEqual(
-                    saved_calls[-1],
-                    (int(round(120 * 1.25)), int(round(80 * 1.25)), int(round(780 * 1.25)), int(round(540 * 1.25))),
-                )
-        finally:
-            telemetry.stop()
-            usage.stop()
-            for ext in ("", "-wal", "-shm"):
-                p = Path("data/test_win_tmp.db" + ext)
-                if p.exists():
-                    p.unlink()
+                    # Restore: must return to previous compact size & position scaled by 1.25
+                    is_max_after = rt.toggle_maximize()
+                    self.assertFalse(is_max_after)
+                    self.assertEqual(
+                        saved_calls[-1],
+                        (int(round(120 * 1.25)), int(round(80 * 1.25)), int(round(780 * 1.25)), int(round(540 * 1.25))),
+                    )
+            finally:
+                telemetry.stop()
+                usage.stop()
 
     def test_clamp_position_respects_100_125_150_scaling(self) -> None:
         import ctypes
@@ -155,8 +154,10 @@ class WindowAndThemeTests(unittest.TestCase):
                 self.assertIn("python.exe", names)
                 self.assertIn("Memory Compression", names)
 
-            # Fast Win32 NtQuerySystemInformation path checks grouping with counts and exact names
+            # Fast Win32 NtQuerySystemInformation path: includes System PID 4, skips Idle PID 0, groups duplicates
             sample_rows = [
+                (0, "System Idle Process", 0, 90_000_000),
+                (4, "System", 8 * 1024 * 1024, 1_500_000),
                 (os.getpid(), "python.exe", 50 * 1024 * 1024, 1_000_000),
                 (os.getpid() + 5000, "python.exe", 20 * 1024 * 1024, 500_000),
                 (os.getpid() + 5002, "python.exe", 30 * 1024 * 1024, 600_000),
@@ -166,6 +167,8 @@ class WindowAndThemeTests(unittest.TestCase):
                 telemetry._proc_cpu_prev.clear()
                 res_nt = telemetry._read_top_processes(limit=10)
                 nt_names = [p["name"] for p in res_nt["by_memory"]]
+                self.assertNotIn("System Idle Process", nt_names)
+                self.assertIn("System", nt_names)
                 self.assertIn("Laptop Manager", nt_names)
                 self.assertIn("python.exe (2)", nt_names)
                 self.assertIn("Memory Compression", nt_names)
@@ -224,55 +227,74 @@ class WindowAndThemeTests(unittest.TestCase):
             on_end.assert_called_once()
         cancel_native_drag()
 
-    def test_legacy_data_migration_merges_once_without_double_counting(self) -> None:
+    def test_unified_data_dir_and_no_additive_migration(self) -> None:
+        import os
+        import tempfile
+        import backend.config as cfg
+
+        self.assertFalse(hasattr(cfg, "migrate_legacy_data_if_needed"))
+        with tempfile.TemporaryDirectory() as td:
+            saved = os.environ.pop("LAPTOP_MANAGER_DATA_DIR", None)
+            try:
+                with patch.dict(os.environ, {"LOCALAPPDATA": td}):
+                    expected = Path(td) / "LaptopManager"
+                    self.assertEqual(cfg.get_data_dir(), expected)
+            finally:
+                if saved is not None:
+                    os.environ["LAPTOP_MANAGER_DATA_DIR"] = saved
+
+    def test_startup_targets_packaged_exe_only(self) -> None:
+        from backend.startup import build_startup_command
+
+        cmd = build_startup_command()
+        self.assertIn("LaptopManager.exe", cmd)
+        self.assertTrue(cmd.endswith("--minimized"))
+        self.assertNotIn("pythonw.exe", cmd.lower())
+        self.assertNotIn("main.py", cmd.lower())
+
+    def test_old_main_py_rows_normalized_to_laptop_manager_exe(self) -> None:
         import sqlite3
         import tempfile
-        from backend.config import migrate_legacy_data_if_needed
+        from datetime import date
 
         with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            src = root / "src_data"
-            dst = root / "exe_data"
-            src.mkdir()
-            dst.mkdir()
+            db_path = Path(td) / "u.db"
+            con = sqlite3.connect(str(db_path))
+            with con:
+                con.execute("CREATE TABLE daily_usage (date TEXT PRIMARY KEY, active_seconds REAL, uptime_seconds REAL)")
+                con.execute("CREATE TABLE app_usage (date TEXT, exe_name TEXT, display_name TEXT, seconds REAL, PRIMARY KEY (date, exe_name))")
+                today_str = date.today().isoformat()
+                con.execute("INSERT INTO app_usage VALUES (?, 'main.py', 'Laptop Manager', 45.0)", (today_str,))
+                con.execute("INSERT INTO app_usage VALUES (?, 'LaptopManager.exe', 'Laptop Manager', 15.0)", (today_str,))
+            con.close()
 
-            (src / "settings.json").write_text('{"window_width": 800}', encoding="utf-8")
-            (src / "cleaner.log").write_text("[ok] log\n", encoding="utf-8")
-
-            s_conn = sqlite3.connect(str(src / "usage.db"))
-            with s_conn:
-                s_conn.execute("CREATE TABLE daily_usage (date TEXT PRIMARY KEY, active_seconds REAL, uptime_seconds REAL)")
-                s_conn.execute("CREATE TABLE app_usage (date TEXT, exe_name TEXT, display_name TEXT, seconds REAL, PRIMARY KEY (date, exe_name))")
-                s_conn.execute("INSERT INTO daily_usage VALUES ('2026-12-05', 12000.0, 15000.0)")
-                s_conn.execute("INSERT INTO app_usage VALUES ('2026-12-05', 'chrome.exe', 'Google Chrome', 3000.0)")
-            s_conn.close()
-
-            d_conn = sqlite3.connect(str(dst / "usage.db"))
-            with d_conn:
-                d_conn.execute("CREATE TABLE daily_usage (date TEXT PRIMARY KEY, active_seconds REAL, uptime_seconds REAL)")
-                d_conn.execute("CREATE TABLE app_usage (date TEXT, exe_name TEXT, display_name TEXT, seconds REAL, PRIMARY KEY (date, exe_name))")
-                d_conn.execute("INSERT INTO daily_usage VALUES ('2026-12-05', 400.0, 16000.0)")
-                d_conn.execute("INSERT INTO app_usage VALUES ('2026-12-05', 'chrome.exe', 'Google Chrome', 120.0)")
-            d_conn.close()
-
-            first = migrate_legacy_data_if_needed(target_dir=dst, legacy_dir=src)
-            second = migrate_legacy_data_if_needed(target_dir=dst, legacy_dir=src)
-            self.assertTrue(first)
-            self.assertFalse(second)
-            self.assertTrue((dst / "settings.json").exists())
-            self.assertTrue((dst / "cleaner.log").exists())
-
-            check = sqlite3.connect(str(dst / "usage.db"))
-            act, up = check.execute("SELECT active_seconds, uptime_seconds FROM daily_usage WHERE date='2026-12-05'").fetchone()
-            app_sec = check.execute("SELECT seconds FROM app_usage WHERE date='2026-12-05' AND exe_name='chrome.exe'").fetchone()[0]
-            check.close()
-            self.assertEqual((act, up), (12400.0, 16000.0))
-            self.assertEqual(app_sec, 3120.0)
+            tr = UsageTracker(db_path=db_path, seed_boot_uptime=False)
+            try:
+                snap = tr.get_usage_snapshot()
+                apps = {a["exe"]: a for a in snap["top_apps"]}
+                self.assertIn("LaptopManager.exe", apps)
+                self.assertNotIn("main.py", apps)
+                self.assertEqual(apps["LaptopManager.exe"]["seconds"], 60)
+                self.assertTrue(snap["weekly_history"][-1]["is_today"])
+                self.assertFalse(snap["weekly_history"][0]["is_today"])
+            finally:
+                tr.stop()
 
     def test_ui_audit_fixes_present(self) -> None:
         html = Path("ui/index.html").read_text(encoding="utf-8")
         js = Path("ui/app.js").read_text(encoding="utf-8")
         css = Path("ui/styles.css").read_text(encoding="utf-8")
+        self.assertIn("v0.9.0", html)
+        self.assertNotIn("Stage 6", html)
+        self.assertIn("Awake time", html)
+        self.assertIn("Awake time", js)
+        self.assertIn("Not enough data", js)
+        self.assertNotIn("Math.max(4, Math.round((actSec", js)
+        self.assertNotIn("Math.max(4, Math.round((upSec", js)
+        self.assertIn("min-height:2px", js)
+        self.assertIn("bin-modal-cap-note", html)
+        self.assertIn("bin-modal-warn", html)
+        self.assertIn("Showing ${binItems.length.toLocaleString()} of ${binCount.toLocaleString()} items", js)
         self.assertIn("All categories", js)
         self.assertIn("storage-total-used-legend", html)
         self.assertIn("storage-total-free-legend", html)

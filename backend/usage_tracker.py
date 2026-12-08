@@ -194,8 +194,7 @@ class UsageTracker:
         """Resolve (storage_exe_name, display_name), distinguishing only this app's own PID."""
         current_pid = os.getpid() if own_pid is None else own_pid
         if pid == current_pid:
-            ident_exe = exe_name if getattr(sys, "frozen", False) else "main.py"
-            return ident_exe, "Laptop Manager"
+            return "LaptopManager.exe", "Laptop Manager"
 
         known = KNOWN_APP_NAMES.get(exe_name.lower())
         if known:
@@ -385,22 +384,34 @@ class UsageTracker:
                 "SELECT exe_name, display_name, seconds FROM app_usage WHERE date = ?",
                 (today_str,),
             ).fetchall():
-                resolved_name = KNOWN_APP_NAMES.get(exe_name.lower(), display_name)
-                app_totals[exe_name] = {
-                    "exe": exe_name,
-                    "name": resolved_name,
-                    "seconds": float(secs),
-                }
+                norm_exe = "LaptopManager.exe" if exe_name.lower() == "main.py" else exe_name
+                resolved_name = (
+                    "Laptop Manager"
+                    if norm_exe == "LaptopManager.exe"
+                    else KNOWN_APP_NAMES.get(norm_exe.lower(), display_name)
+                )
+                if norm_exe in app_totals:
+                    app_totals[norm_exe]["seconds"] += float(secs)
+                else:
+                    app_totals[norm_exe] = {
+                        "exe": norm_exe,
+                        "name": resolved_name,
+                        "seconds": float(secs),
+                    }
 
             if self._pending_day == today_str:
                 for (exe_name, display_name), secs in self._pending_apps.items():
-                    if exe_name in app_totals:
-                        app_totals[exe_name]["seconds"] += secs
-                        app_totals[exe_name]["name"] = display_name
+                    norm_exe = "LaptopManager.exe" if exe_name.lower() == "main.py" else exe_name
+                    resolved_name = (
+                        "Laptop Manager" if norm_exe == "LaptopManager.exe" else display_name
+                    )
+                    if norm_exe in app_totals:
+                        app_totals[norm_exe]["seconds"] += secs
+                        app_totals[norm_exe]["name"] = resolved_name
                     else:
-                        app_totals[exe_name] = {
-                            "exe": exe_name,
-                            "name": display_name,
+                        app_totals[norm_exe] = {
+                            "exe": norm_exe,
+                            "name": resolved_name,
                             "seconds": float(secs),
                         }
 
@@ -416,6 +427,7 @@ class UsageTracker:
                     "date": d_str,
                     "day": "Today" if is_today else d.strftime("%a"),
                     "full_label": f"{d.strftime('%a, %b %d')}" + (" (Today)" if is_today else ""),
+                    "is_today": is_today,
                     "tracked": tracked,
                     "active_seconds": int(round(active_sec)),
                     "uptime_seconds": int(round(uptime_sec)),

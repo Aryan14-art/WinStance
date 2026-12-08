@@ -126,7 +126,7 @@ class LaptopManagerAPI:
         usage = self._usage.get_usage_snapshot()
 
         data["stage"] = (
-            "Sandbox Test" if self._sandbox_cleaner is not None else "Stage 6 · Ready"
+            "v0.9.0 · Sandbox" if self._sandbox_cleaner is not None else "v0.9.0"
         )
         if live:
             data["device"] = live["device"]

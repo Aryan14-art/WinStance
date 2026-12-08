@@ -733,11 +733,14 @@ class TelemetrySampler:
                     if spi.ImageName.Buffer and spi.ImageName.Length
                     else ""
                 )
+                if pid == 4 and not name:
+                    name = "System"
+                priv_bytes = max(0, int(spi.WorkingSetPrivateSize))
                 rows.append(
                     (
                         pid,
                         name,
-                        int(spi.WorkingSetSize),
+                        priv_bytes,
                         int(spi.UserTime + spi.KernelTime),
                     )
                 )
@@ -764,7 +767,7 @@ class TelemetrySampler:
         if snapshot is not None:
             active_pids: set[int] = set()
             for pid, name, rss_bytes, ticks in snapshot:
-                if pid <= 4 or not name or name.lower() in ("system idle process", "idle"):
+                if pid == 0 or not name or name.lower() in ("system idle process", "idle"):
                     continue
                 active_pids.add(pid)
                 prev = self._proc_cpu_prev.get(pid)
@@ -789,9 +792,9 @@ class TelemetrySampler:
             active_pids = set()
             for proc in psutil.process_iter(["pid", "name", "memory_info"]):
                 pid = proc.pid
-                if pid <= 4:
+                if pid == 0:
                     continue
-                name = proc.info.get("name")
+                name = proc.info.get("name") or ("System" if pid == 4 else "")
                 if not name or name.lower() in ("system idle process", "idle"):
                     continue
                 active_pids.add(pid)

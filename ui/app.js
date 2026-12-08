@@ -271,11 +271,11 @@ function renderPerformance(data) {
 function renderUsage(data) {
   const usg = data.usage;
   const history = usg.weekly_history || [];
-  const todayRow = history[history.length - 1] || { active_seconds: 0, active_minutes: 0, uptime_minutes: 0 };
-  const trackedDays = history.filter((d) => d.tracked);
+  const todayRow = history.find((d) => d.is_today) || history[history.length - 1] || { active_seconds: 0, active_minutes: 0, uptime_minutes: 0 };
+  const completedDays = history.filter((d, idx) => d.tracked && (d.is_today !== undefined ? !d.is_today : idx < history.length - 1));
   const avgActiveSec =
-    trackedDays.length > 0
-      ? trackedDays.reduce((sum, d) => sum + (d.active_seconds || 0), 0) / trackedDays.length
+    completedDays.length > 0
+      ? completedDays.reduce((sum, d) => sum + (d.active_seconds || 0), 0) / completedDays.length
       : 0;
 
   const liveUptimeMin =
@@ -286,11 +286,16 @@ function renderUsage(data) {
   document.getElementById("usg-today").textContent =
     formatDuration(todayRow.active_seconds, todayRow.active_minutes);
   document.getElementById("usg-uptime").textContent = formatMinutes(liveUptimeMin);
-  document.getElementById("usg-avg").textContent = formatDuration(avgActiveSec, 0);
-  document.getElementById("usg-avg-days").textContent =
-    trackedDays.length === 1
-      ? "From 1 tracked day"
-      : `From ${trackedDays.length} tracked days`;
+  if (completedDays.length > 0) {
+    document.getElementById("usg-avg").textContent = formatDuration(avgActiveSec, 0);
+    document.getElementById("usg-avg-days").textContent =
+      completedDays.length === 1
+        ? "From 1 completed day"
+        : `From ${completedDays.length} completed days`;
+  } else {
+    document.getElementById("usg-avg").textContent = "Not enough data";
+    document.getElementById("usg-avg-days").textContent = "Needs 1 completed day";
+  }
 
   const maxSec = Math.max(
     60,
@@ -312,17 +317,19 @@ function renderUsage(data) {
 
       const upSec = d.uptime_seconds || 0;
       const actSec = d.active_seconds || 0;
-      const upPct = upSec > 0 ? Math.max(4, Math.round((upSec / maxSec) * 100)) : 0;
-      const actPct = actSec > 0 ? Math.max(4, Math.round((actSec / maxSec) * 100)) : 0;
+      const upPct = upSec > 0 ? Math.min(100, (upSec / maxSec) * 100) : 0;
+      const actPct = actSec > 0 ? Math.min(100, (actSec / maxSec) * 100) : 0;
+      const upStyle = upSec > 0 ? `height:${upPct.toFixed(2)}%; min-height:2px;` : "height:0; min-height:0;";
+      const actStyle = actSec > 0 ? `height:${actPct.toFixed(2)}%; min-height:2px;` : "height:0; min-height:0;";
       const activeText = formatDuration(actSec, d.active_minutes);
       const uptimeText = formatDuration(d.uptime_seconds, d.uptime_minutes);
       return `
         <div class="day-col">
-          <div class="day-tooltip">${d.full_label}<br/>Active: ${activeText} · Uptime: ${uptimeText}</div>
+          <div class="day-tooltip">${d.full_label}<br/>Active: ${activeText} · Awake time: ${uptimeText}</div>
           <div class="day-val">${formatBarValue(actSec)}</div>
           <div class="day-bar-wrap">
-            <div class="day-bar-uptime" style="height:${upPct}%"></div>
-            <div class="day-bar-active" style="height:${actPct}%"></div>
+            <div class="day-bar-uptime" style="${upStyle}"></div>
+            <div class="day-bar-active" style="${actStyle}"></div>
           </div>
           <div class="day-label">${d.day}</div>
         </div>
@@ -648,6 +655,22 @@ function renderCleaner(data) {
   document.getElementById("btn-page-next").disabled = !cleaner.scanned || cleanerPage >= totalPages;
 
   const binItems = cleaner.recycle_bin_items || [];
+  const binWarn = document.getElementById("bin-modal-warn");
+  const binCapNote = document.getElementById("bin-modal-cap-note");
+  if (binWarn) {
+    binWarn.textContent = binCount > 0
+      ? `Warning: Emptying the Recycle Bin permanently deletes all ${binCount.toLocaleString()} ${binCount === 1 ? "item" : "items"} (${formatBytes(cleaner.recycle_bin_size_bytes || 0)}).`
+      : "Recycle Bin is currently empty.";
+  }
+  if (binCapNote) {
+    if (binCount > binItems.length) {
+      binCapNote.textContent = `Showing ${binItems.length.toLocaleString()} of ${binCount.toLocaleString()} items`;
+      binCapNote.classList.remove("hidden");
+    } else {
+      binCapNote.textContent = "";
+      binCapNote.classList.add("hidden");
+    }
+  }
   const binList = document.getElementById("bin-modal-list");
   if (!binItems.length) {
     binList.innerHTML = `<div class="muted small" style="padding: 12px 4px;">Recycle Bin is empty.</div>`;

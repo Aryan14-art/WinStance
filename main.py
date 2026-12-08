@@ -23,7 +23,6 @@ from backend.config import (
     get_data_dir,
     get_resource_dir,
     load_settings,
-    migrate_legacy_data_if_needed,
     save_settings,
 )
 from backend.startup import sync_startup_path_if_enabled
@@ -321,7 +320,6 @@ def main() -> None:
         guard.release()
         return
 
-    migrate_legacy_data_if_needed()
     sync_startup_path_if_enabled()
 
     settings = load_settings()
