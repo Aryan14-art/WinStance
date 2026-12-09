@@ -384,6 +384,11 @@ class WindowAndThemeTests(unittest.TestCase):
         mon.c_cpu_perf = 13
         mon.disk_available = True
         mon.cpu_perf_available = False
+        mon.gpu_engine_available = False
+        mon.c_gpu_engine = 0
+        mon._enable_gpu_engine = False
+        mon._nvidia_luid = None
+        mon._last_luid_refresh = 0.0
         mon._primed = True
 
         # Return 97.5% idle time, 2*MIB read, 1*MIB write
@@ -399,7 +404,7 @@ class WindowAndThemeTests(unittest.TestCase):
             patch.object(tel_mod.pdh, "PdhCollectQueryData", return_value=0),
             patch.object(tel_mod.pdh, "PdhGetFormattedCounterValue", side_effect=fake_get_fmt),
         ):
-            disk_res, _ = mon.collect()
+            disk_res, _, _ = mon.collect()
             self.assertIsNotNone(disk_res)
             assert disk_res is not None
             self.assertAlmostEqual(disk_res[0], 2.5, places=2)
@@ -660,6 +665,110 @@ class WindowAndThemeTests(unittest.TestCase):
             self.assertIn("cpu_pct", snap_after["overview"])
         finally:
             ts.stop()
+
+    def test_gpu_luid_mapping_engine_clamp_reset_and_nvml_fallback(self) -> None:
+        import backend.telemetry as tel_mod
+
+        target_luid = "luid_0x00000000_0x0000fa69"
+        other_luid = "luid_0x00000000_0x0001232e"
+
+        # 1. DXGI adapter lookup returns valid non-software LUID on this NVIDIA machine
+        detected_luid = tel_mod.get_nvidia_adapter_luid()
+        self.assertIsNotNone(detected_luid)
+        assert detected_luid is not None
+        self.assertTrue(detected_luid.startswith("luid_0x"))
+
+        # 2. Aggregates ONLY matching LUID across 5 engine buckets, takes highest engine, clamps 0..100
+        samples = [
+            (f"pid_100_{other_luid}_phys_0_eng_0_engtype_3d", 95.0),
+            (f"pid_101_{target_luid}_phys_0_eng_0_engtype_3d", 12.4),
+            (f"pid_102_{target_luid}_phys_0_eng_0_engtype_3d", 18.2),
+            (f"pid_103_{target_luid}_phys_0_eng_1_engtype_copy", 44.0),
+            (f"pid_104_{target_luid}_phys_0_eng_2_engtype_videodecode", 21.0),
+            (f"pid_105_{target_luid}_phys_0_eng_3_engtype_videoencode", 5.0),
+            (f"pid_106_{target_luid}_phys_0_eng_4_engtype_compute_0", 30.0),
+            (f"pid_107_{target_luid}_phys_0_eng_5_engtype_cuda", 10.0),
+        ]
+        res = tel_mod.aggregate_gpu_engine_utilization(samples, target_luid)
+        self.assertEqual(res, (44, "Copy"))
+
+        # Clamps >100% transient spikes to 100 and <0 to 0
+        spike_samples = [
+            (f"pid_1_{target_luid}_phys_0_eng_0_engtype_3d", 72.5),
+            (f"pid_2_{target_luid}_phys_0_eng_0_engtype_3d", 42.1),
+        ]
+        self.assertEqual(tel_mod.aggregate_gpu_engine_utilization(spike_samples, target_luid), (100, "3D"))
+        self.assertEqual(
+            tel_mod.aggregate_gpu_engine_utilization(
+                [(f"pid_1_{target_luid}_phys_0_eng_0_engtype_3d", -4.0)], target_luid
+            ),
+            (0, "3D"),
+        )
+        # Missing LUID returns None cleanly -> triggers NVML fallback
+        self.assertIsNone(tel_mod.aggregate_gpu_engine_utilization(samples, "luid_0x00000000_0xdeadbeef"))
+
+        # 3. LUID change after driver reset / sleep recovers automatically
+        mon = tel_mod._PdhMonitor.__new__(tel_mod._PdhMonitor)
+        mon.query = 1
+        mon.c_disk_time = 0
+        mon.c_disk_read = 0
+        mon.c_disk_write = 0
+        mon.c_cpu_perf = 0
+        mon.c_gpu_engine = 2
+        mon.disk_available = False
+        mon.cpu_perf_available = False
+        mon.gpu_engine_available = True
+        mon._enable_gpu_engine = True
+        mon._nvidia_luid = "luid_0x00000000_0x00001111"
+        mon._last_luid_refresh = 1000.0
+        mon._primed = True
+
+        new_luid = "luid_0x00000000_0x00002222"
+        with (
+            patch.object(tel_mod.pdh, "PdhCollectQueryData", return_value=0),
+            patch.object(mon, "_read_gpu_engine_array", return_value=[(f"pid_5_{new_luid}_phys_0_eng_0_engtype_3d", 37.6)]),
+            patch.object(tel_mod, "get_nvidia_adapter_luid", return_value=new_luid),
+            patch.object(tel_mod.time, "monotonic", return_value=1001.0),
+        ):
+            _, _, gpu_pdh = mon.collect()
+        self.assertEqual(gpu_pdh, (38, "3D"))
+        self.assertEqual(mon._nvidia_luid, new_luid)
+
+        # 4. NVML fallback preserves VRAM and temperature and swaps tooltip cleanly
+        ts = TelemetrySampler(10)
+        try:
+            fake_nvml = MagicMock()
+            fake_nvml.NVML_TEMPERATURE_GPU = 0
+            fake_nvml.NVML_CLOCK_GRAPHICS = 0
+            fake_nvml.nvmlDeviceGetUtilizationRates.return_value = type("U", (), {"gpu": 19})()
+            fake_nvml.nvmlDeviceGetMemoryInfo.return_value = type("M", (), {"used": 2 * tel_mod.GIB, "total": 4 * tel_mod.GIB})()
+            fake_nvml.nvmlDeviceGetTemperature.return_value = 51
+            fake_nvml.nvmlDeviceGetClockInfo.return_value = 600
+            ts._nvml_ready = True
+            ts._gpu_handle = object()
+            ts._gpu_name = "Test RTX"
+
+            with patch.object(tel_mod, "pynvml", fake_nvml):
+                pdh_res = ts._read_gpu((42, "3D"))
+                self.assertEqual(pdh_res["pct"], 42)
+                self.assertEqual(pdh_res["pct_source"], "pdh")
+                self.assertEqual(pdh_res["pct_tooltip"], "Busiest GPU engine, like Task Manager")
+                self.assertEqual(pdh_res["vram_used_gb"], 2.0)
+                self.assertEqual(pdh_res["temp"], "51 °C")
+
+                fb_res = ts._read_gpu(None)
+                self.assertEqual(fb_res["pct"], 19)
+                self.assertEqual(fb_res["pct_source"], "nvml")
+                self.assertIn("NVML fallback", fb_res["pct_tooltip"])
+                self.assertEqual(fb_res["vram_used_gb"], 2.0)
+                self.assertEqual(fb_res["temp"], "51 °C")
+        finally:
+            ts.stop()
+
+        js = Path("ui/app.js").read_text(encoding="utf-8")
+        self.assertIn("Busiest GPU engine, like Task Manager", js)
+        self.assertIn("ovGpuValEl.title = gpuTooltip;", js)
+        self.assertIn("perfGpuValEl.title =", js)
 
 
 if __name__ == "__main__":

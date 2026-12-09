@@ -640,13 +640,20 @@ function renderOverview(data) {
   ovGpuTitleEl.textContent = "GPU";
   ovGpuTitleEl.title = data.device.gpu || "GPU";
   const ovGpuValEl = document.getElementById("ov-gpu-pct");
+  const gpuTooltip =
+    ov.gpu_pct_tooltip ||
+    (ov.gpu_pct_source === "pdh"
+      ? "Busiest GPU engine, like Task Manager"
+      : "NVML fallback (Windows GPU counters unavailable)");
   if (gpuAvailable) {
     ovGpuValEl.textContent = `${ov.gpu_pct}%`;
+    ovGpuValEl.title = gpuTooltip;
     ovGpuValEl.classList.remove("value-na");
     setRingGauge("ring-gpu", ov.gpu_pct);
     document.getElementById("ov-gpu-temp").textContent = `Temp: ${ov.gpu_temp}`;
   } else {
     ovGpuValEl.textContent = "Not available";
+    ovGpuValEl.title = "No NVIDIA GPU";
     ovGpuValEl.classList.add("value-na");
     setRingGauge("ring-gpu", 0);
     document.getElementById("ov-gpu-temp").textContent = "No NVIDIA GPU";
@@ -699,6 +706,12 @@ function renderPerformance(data) {
     gpuLabelName && gpuLabelName !== "GPU" ? `GPU · ${gpuLabelName}` : "GPU";
   const perfGpuValEl = document.getElementById("perf-gpu-val");
   perfGpuValEl.textContent = gpuAvailable ? `${ov.gpu_pct}%` : "Not available";
+  perfGpuValEl.title = gpuAvailable
+    ? ov.gpu_pct_tooltip ||
+      (ov.gpu_pct_source === "pdh"
+        ? "Busiest GPU engine, like Task Manager"
+        : "NVML fallback (Windows GPU counters unavailable)")
+    : "No NVIDIA GPU";
   perfGpuValEl.classList.toggle("value-na", !gpuAvailable);
   const clockPart = perf.gpu_clock_mhz !== null && perf.gpu_clock_mhz !== undefined
     ? ` · ${perf.gpu_clock_mhz} MHz`
