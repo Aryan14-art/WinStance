@@ -12,8 +12,8 @@ APP_NAME = "LaptopManager"
 APP_TITLE = "Laptop Manager"
 DEFAULT_WIDTH = 780
 DEFAULT_HEIGHT = 540
-MIN_WIDTH = 440
-MIN_HEIGHT = 440
+MIN_WIDTH = 480
+MIN_HEIGHT = 480
 
 
 def get_resource_dir() -> Path:

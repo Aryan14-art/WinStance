@@ -426,6 +426,53 @@ class WindowAndThemeTests(unittest.TestCase):
             finally:
                 ts.stop()
 
+    def test_phase1_compact_layout_min_size_dpi_and_accessibility(self) -> None:
+        import ctypes
+        import backend.win32_helpers as w32
+
+        self.assertEqual((MIN_WIDTH, MIN_HEIGHT), (480, 480))
+
+        # Verify WM_GETMINMAXINFO enforces MIN_WIDTH x MIN_HEIGHT across 100%, 125%, 150% DPI scaling
+        with (
+            patch.object(w32.user32, "SetWindowLongPtrW", return_value=999),
+            patch.object(w32.user32, "GetWindowLongPtrW", return_value=0),
+            patch.object(w32.user32, "SetWindowPos", return_value=1),
+            patch.object(w32.user32, "MonitorFromWindow", return_value=0),
+        ):
+            w32._SUBCLASS_REFS.pop(98765, None)
+            w32.enable_frameless_resize(98765, MIN_WIDTH, MIN_HEIGHT)
+            cb = w32._SUBCLASS_REFS[98765][0]
+            try:
+                for scale in (1.0, 1.25, 1.5):
+                    mmi = w32.MINMAXINFO()
+                    with patch.object(w32, "get_hwnd_scale", return_value=scale):
+                        cb(98765, w32.WM_GETMINMAXINFO, 0, ctypes.addressof(mmi))
+                    self.assertEqual(mmi.ptMinTrackSize.x, int(round(480 * scale)))
+                    self.assertEqual(mmi.ptMinTrackSize.y, int(round(480 * scale)))
+            finally:
+                w32._SUBCLASS_REFS.pop(98765, None)
+
+        css = Path("ui/styles.css").read_text(encoding="utf-8")
+        html = Path("ui/index.html").read_text(encoding="utf-8")
+        js = Path("ui/app.js").read_text(encoding="utf-8")
+
+        # Single-row tabs & compact 2x2 overview grid preserved down to MIN_WIDTH
+        self.assertIn("flex-wrap: nowrap;", css)
+        self.assertNotIn("@media (max-width: 579px) {\n  .overview-kpi-grid", css)
+        self.assertIn("min-height: 32px;", css)
+        self.assertIn("min-width: 32px;", css)
+        self.assertIn("outline: 2px solid var(--accent);", css)
+        self.assertIn("--text-muted: #92959C;", css)
+        self.assertIn("--text-red-small: #FF6B7F;", css)
+        self.assertIn("--accent-text: #FFFFFF;", css)
+        self.assertNotIn("display: none;\n}\n\n.toggle-track", css)
+
+        # Modals & controls accessibility
+        self.assertIn('role="dialog" aria-modal="true"', html)
+        self.assertIn("tab-label-short", html)
+        self.assertIn("openModal(", js)
+        self.assertIn("closeModal(", js)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -15,6 +15,53 @@ let cachedWeekView = null;
 let cachedDayView = null;
 let usageLastAutoRefresh = 0;
 
+let activeModalId = null;
+let lastFocusedBeforeModal = null;
+
+function getFocusableInModal(modalEl) {
+  if (!modalEl) return [];
+  const selectors = [
+    "button:not(:disabled)",
+    "input:not(:disabled)",
+    "select:not(:disabled)",
+    "[href]",
+    '[tabindex]:not([tabindex="-1"])',
+  ].join(",");
+  return Array.from(modalEl.querySelectorAll(selectors)).filter(
+    (el) => el.offsetParent !== null || el.getClientRects().length > 0
+  );
+}
+
+function openModal(modalId, preferredSelector = null) {
+  const modalEl = document.getElementById(modalId);
+  if (!modalEl) return;
+  if (!activeModalId) {
+    lastFocusedBeforeModal = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  }
+  activeModalId = modalId;
+  modalEl.classList.remove("hidden");
+  const target =
+    (preferredSelector ? modalEl.querySelector(preferredSelector) : null) ||
+    getFocusableInModal(modalEl)[0];
+  if (target instanceof HTMLElement) {
+    requestAnimationFrame(() => target.focus());
+  }
+}
+
+function closeModal(modalId) {
+  const modalEl = document.getElementById(modalId);
+  if (!modalEl) return;
+  modalEl.classList.add("hidden");
+  if (activeModalId === modalId) {
+    activeModalId = null;
+    const prev = lastFocusedBeforeModal;
+    lastFocusedBeforeModal = null;
+    if (prev && prev.isConnected) {
+      requestAnimationFrame(() => prev.focus());
+    }
+  }
+}
+
 function escapeHtml(str) {
   return String(str ?? "")
     .replace(/&/g, "&amp;")
@@ -57,7 +104,7 @@ function renderAppsCollection(container, apps) {
           ? `<span class="app-share">(${formatDuration(a.video_seconds)} video)</span>`
           : "";
       return `
-        <div class="app-row app-row-clickable" data-app-exe="${escapeHtml(a.exe)}" title="Click to view daily history">
+        <button type="button" class="app-row app-row-clickable" data-app-exe="${escapeHtml(a.exe)}" title="Click to view daily history">
           <div class="app-row-top">
             <span>${escapeHtml(a.name)}<span class="app-exe">(${escapeHtml(a.exe)})</span></span>
             <span class="app-row-metrics">
@@ -67,7 +114,7 @@ function renderAppsCollection(container, apps) {
             </span>
           </div>
           <div class="progress-bar"><div class="progress-fill" style="width:${pct}%"></div></div>
-        </div>
+        </button>
       `;
     })
     .join("");
@@ -76,8 +123,12 @@ function renderAppsCollection(container, apps) {
 function setUsageMode(mode) {
   usageViewMode = mode === "day" ? "day" : "week";
   const isDay = usageViewMode === "day";
-  document.getElementById("btn-usage-week")?.classList.toggle("active", !isDay);
-  document.getElementById("btn-usage-day")?.classList.toggle("active", isDay);
+  const weekBtn = document.getElementById("btn-usage-week");
+  const dayBtn = document.getElementById("btn-usage-day");
+  weekBtn?.classList.toggle("active", !isDay);
+  weekBtn?.setAttribute("aria-selected", String(!isDay));
+  dayBtn?.classList.toggle("active", isDay);
+  dayBtn?.setAttribute("aria-selected", String(isDay));
   document.getElementById("usage-week-nav")?.classList.toggle("hidden", isDay);
   document.getElementById("usage-day-nav")?.classList.toggle("hidden", !isDay);
   document.getElementById("usage-week-panel")?.classList.toggle("hidden", isDay);
@@ -174,7 +225,7 @@ function renderWeekPanel(weekData) {
         const selectedCls = usageViewMode === "day" && usageSelectedDate === d.date ? "selected-day" : "";
 
         return `
-          <div class="day-col ${selectedCls}" data-day-date="${escapeHtml(d.date)}">
+          <button type="button" class="day-col ${selectedCls}" data-day-date="${escapeHtml(d.date)}" aria-label="${tipHead}: ${d.at_least ? "At least " : ""}${activeText}">
             <div class="day-tooltip">${tipHead}<br/>Total: ${d.at_least ? "At least " : ""}${activeText} · Video: ${videoText} · Awake time: ${uptimeText}</div>
             <div class="day-val">${formatBarValue(actSec)}</div>
             <div class="day-bar-wrap">
@@ -186,7 +237,7 @@ function renderWeekPanel(weekData) {
             </div>
             <div class="day-label">${escapeHtml(d.day)}</div>
             ${statusLine}
-          </div>
+          </button>
         `;
       })
       .join("");
@@ -390,7 +441,7 @@ async function openAppHistory(exeName) {
       })
       .join("");
   }
-  document.getElementById("app-history-modal").classList.remove("hidden");
+  openModal("app-history-modal", "#btn-ok-app-modal");
 }
 
 function formatMinutes(totalMin) {
@@ -546,9 +597,13 @@ function renderOverview(data) {
   const ov = data.overview;
   const perf = data.performance;
   document.getElementById("stage-badge").textContent = data.stage;
-  document.getElementById("dev-model").textContent = data.device.model;
-  document.getElementById("dev-specs").textContent =
-    `${data.device.cpu} · ${data.device.gpu} · ${data.device.ram} · ${data.device.os}`;
+  const devModelEl = document.getElementById("dev-model");
+  const devSpecsEl = document.getElementById("dev-specs");
+  const specsStr = `${data.device.cpu} · ${data.device.gpu} · ${data.device.ram} · ${data.device.os}`;
+  devModelEl.textContent = data.device.model;
+  devModelEl.title = data.device.model;
+  devSpecsEl.textContent = specsStr;
+  devSpecsEl.title = specsStr;
 
   document.getElementById("toggle-startup").checked = Boolean(data.settings?.start_with_windows);
 
@@ -945,7 +1000,7 @@ function renderCleaner(data) {
           : escapeHtml(item.category);
         return `
           <tr class="${rowCls}" data-id="${escapeHtml(item.id)}">
-            <td><input type="checkbox" class="cleaner-chk" data-id="${escapeHtml(item.id)}" ${checked} ${disabledAttr} /></td>
+            <td><input type="checkbox" class="cleaner-chk" data-id="${escapeHtml(item.id)}" aria-label="Select ${escapeHtml(item.path)}" ${checked} ${disabledAttr} /></td>
             <td><span class="badge-muted">${catLabel}</span></td>
             <td class="path-cell" title="${escapeHtml(item.path)}">${escapeHtml(item.path)}</td>
             <td style="text-align:right;">${formatBytes(item.size_bytes)}</td>
@@ -1026,23 +1081,86 @@ function applyMaximizeUI(maximized) {
   btn.setAttribute("aria-label", maximized ? "Restore" : "Maximise");
 }
 
+function activateTab(btn) {
+  if (!btn) return;
+  document.querySelectorAll(".tab-btn").forEach((b) => {
+    b.classList.remove("active");
+    b.setAttribute("aria-selected", "false");
+  });
+  document.querySelectorAll(".tab-panel").forEach((p) => p.classList.remove("active"));
+  btn.classList.add("active");
+  btn.setAttribute("aria-selected", "true");
+  document.getElementById(`tab-${btn.dataset.tab}`)?.classList.add("active");
+  btn.scrollIntoView({ block: "nearest", inline: "nearest" });
+  if (btn.dataset.tab === "usage") {
+    if (usageViewMode === "day" && usageSelectedDate) {
+      loadDayView(usageSelectedDate);
+    } else {
+      loadWeekView(usageWeekOffset);
+    }
+  }
+}
+
 function wireEvents() {
-  document.querySelectorAll(".tab-btn").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      document.querySelectorAll(".tab-btn").forEach((b) => {
-        b.classList.remove("active");
-        b.setAttribute("aria-selected", "false");
-      });
-      document.querySelectorAll(".tab-panel").forEach((p) => p.classList.remove("active"));
-      btn.classList.add("active");
-      btn.setAttribute("aria-selected", "true");
-      document.getElementById(`tab-${btn.dataset.tab}`).classList.add("active");
-      if (btn.dataset.tab === "usage") {
-        if (usageViewMode === "day" && usageSelectedDate) {
-          loadDayView(usageSelectedDate);
-        } else {
-          loadWeekView(usageWeekOffset);
-        }
+  const tabButtons = Array.from(document.querySelectorAll(".tab-btn"));
+  tabButtons.forEach((btn, idx) => {
+    btn.addEventListener("click", () => activateTab(btn));
+    btn.addEventListener("focus", () => {
+      btn.scrollIntoView({ block: "nearest", inline: "nearest" });
+    });
+    btn.addEventListener("keydown", (e) => {
+      if (e.key === "ArrowRight") {
+        e.preventDefault();
+        const next = tabButtons[(idx + 1) % tabButtons.length];
+        next.focus();
+      } else if (e.key === "ArrowLeft") {
+        e.preventDefault();
+        const prev = tabButtons[(idx - 1 + tabButtons.length) % tabButtons.length];
+        prev.focus();
+      } else if (e.key === "Home") {
+        e.preventDefault();
+        tabButtons[0].focus();
+      } else if (e.key === "End") {
+        e.preventDefault();
+        tabButtons[tabButtons.length - 1].focus();
+      }
+    });
+  });
+
+  document.addEventListener("keydown", (e) => {
+    if (!activeModalId) return;
+    const modalEl = document.getElementById(activeModalId);
+    if (!modalEl || modalEl.classList.contains("hidden")) {
+      activeModalId = null;
+      return;
+    }
+    if (e.key === "Escape") {
+      e.preventDefault();
+      closeModal(activeModalId);
+      return;
+    }
+    if (e.key === "Tab") {
+      const focusable = getFocusableInModal(modalEl);
+      if (!focusable.length) {
+        e.preventDefault();
+        return;
+      }
+      const first = focusable[0];
+      const last = focusable[focusable.length - 1];
+      if (e.shiftKey && (document.activeElement === first || !modalEl.contains(document.activeElement))) {
+        e.preventDefault();
+        last.focus();
+      } else if (!e.shiftKey && (document.activeElement === last || !modalEl.contains(document.activeElement))) {
+        e.preventDefault();
+        first.focus();
+      }
+    }
+  });
+
+  document.querySelectorAll(".modal-backdrop").forEach((backdrop) => {
+    backdrop.addEventListener("click", (e) => {
+      if (e.target === backdrop && backdrop.id) {
+        closeModal(backdrop.id);
       }
     });
   });
@@ -1101,11 +1219,11 @@ function wireEvents() {
   });
 
   document.getElementById("btn-close-app-modal")?.addEventListener("click", () => {
-    document.getElementById("app-history-modal")?.classList.add("hidden");
+    closeModal("app-history-modal");
   });
 
   document.getElementById("btn-ok-app-modal")?.addEventListener("click", () => {
-    document.getElementById("app-history-modal")?.classList.add("hidden");
+    closeModal("app-history-modal");
   });
 
   document.getElementById("btn-minimize").addEventListener("click", () => {
@@ -1241,15 +1359,15 @@ function wireEvents() {
   });
 
   document.getElementById("btn-view-folders").addEventListener("click", () => {
-    document.getElementById("folders-modal").classList.remove("hidden");
+    openModal("folders-modal", "#btn-ok-folders");
   });
 
   document.getElementById("btn-close-folders").addEventListener("click", () => {
-    document.getElementById("folders-modal").classList.add("hidden");
+    closeModal("folders-modal");
   });
 
   document.getElementById("btn-ok-folders").addEventListener("click", () => {
-    document.getElementById("folders-modal").classList.add("hidden");
+    closeModal("folders-modal");
   });
 
   document.getElementById("btn-scan-cleaner").addEventListener("click", async () => {
@@ -1290,15 +1408,15 @@ function wireEvents() {
     const count = selectedCleanerMap.size;
     document.getElementById("confirm-delete-summary").textContent =
       `Move ${count} ${count === 1 ? "file" : "files"} (${formatBytes(totalBytes)}) to the ${state?.cleaner?.sandbox_mode ? "Mocked Recycle Bin" : "Recycle Bin"}?`;
-    document.getElementById("confirm-delete-modal").classList.remove("hidden");
+    openModal("confirm-delete-modal", "#btn-cancel-delete");
   });
 
   document.getElementById("btn-close-delete-modal").addEventListener("click", () => {
-    document.getElementById("confirm-delete-modal").classList.add("hidden");
+    closeModal("confirm-delete-modal");
   });
 
   document.getElementById("btn-cancel-delete").addEventListener("click", () => {
-    document.getElementById("confirm-delete-modal").classList.add("hidden");
+    closeModal("confirm-delete-modal");
   });
 
   document.getElementById("btn-confirm-delete").addEventListener("click", async () => {
@@ -1315,7 +1433,7 @@ function wireEvents() {
         cleanerCategory,
         cleanerFilter24h
       );
-      document.getElementById("confirm-delete-modal").classList.add("hidden");
+      closeModal("confirm-delete-modal");
       (res.deleted_ids || []).forEach((id) => selectedCleanerMap.delete(id));
       // Also clear skipped/errored items from active selection
       selectedCleanerMap.clear();
@@ -1344,15 +1462,15 @@ function wireEvents() {
       document.getElementById("log-modal-lines").textContent =
         logData.lines && logData.lines.length ? logData.lines.join("\n") : "No cleaner actions logged yet.";
     }
-    document.getElementById("log-modal").classList.remove("hidden");
+    openModal("log-modal", "#btn-ok-log");
   });
 
   document.getElementById("btn-close-log").addEventListener("click", () => {
-    document.getElementById("log-modal").classList.add("hidden");
+    closeModal("log-modal");
   });
 
   document.getElementById("btn-ok-log").addEventListener("click", () => {
-    document.getElementById("log-modal").classList.add("hidden");
+    closeModal("log-modal");
   });
 }
 

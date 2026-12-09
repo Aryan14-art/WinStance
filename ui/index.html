@@ -35,11 +35,42 @@
 
     <!-- Pill-Shaped Top Tabs -->
     <nav class="tab-bar" role="tablist" aria-label="Sections">
-      <button class="tab-btn active" data-tab="overview" role="tab" aria-selected="true">Overview</button>
-      <button class="tab-btn" data-tab="performance" role="tab" aria-selected="false">Performance</button>
-      <button class="tab-btn" data-tab="usage" role="tab" aria-selected="false">Usage</button>
-      <button class="tab-btn" data-tab="storage" role="tab" aria-selected="false">Storage</button>
-      <button class="tab-btn" data-tab="cleaner" role="tab" aria-selected="false">Cleaner</button>
+      <button class="tab-btn active" id="tab-btn-overview" data-tab="overview" role="tab" aria-selected="true" aria-controls="tab-overview" aria-label="Overview" title="Overview">
+        <svg class="tab-icon" width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+          <rect x="2" y="2" width="5" height="5" rx="1.2" stroke="currentColor" stroke-width="1.4"/>
+          <rect x="9" y="2" width="5" height="5" rx="1.2" stroke="currentColor" stroke-width="1.4"/>
+          <rect x="2" y="9" width="5" height="5" rx="1.2" stroke="currentColor" stroke-width="1.4"/>
+          <rect x="9" y="9" width="5" height="5" rx="1.2" stroke="currentColor" stroke-width="1.4"/>
+        </svg>
+        <span class="tab-label-full">Overview</span><span class="tab-label-short" aria-hidden="true">Overview</span>
+      </button>
+      <button class="tab-btn" id="tab-btn-performance" data-tab="performance" role="tab" aria-selected="false" aria-controls="tab-performance" aria-label="Performance" title="Performance">
+        <svg class="tab-icon" width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+          <path d="M1.5 9h2.6l1.5-4.2 2.2 6.4 1.9-5 1.4 2.8h3.4" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+        <span class="tab-label-full">Performance</span><span class="tab-label-short" aria-hidden="true">Perf</span>
+      </button>
+      <button class="tab-btn" id="tab-btn-usage" data-tab="usage" role="tab" aria-selected="false" aria-controls="tab-usage" aria-label="Usage" title="Usage">
+        <svg class="tab-icon" width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+          <circle cx="8" cy="8" r="5.8" stroke="currentColor" stroke-width="1.4"/>
+          <path d="M8 4.8v3.5l2.3 1.4" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+        <span class="tab-label-full">Usage</span><span class="tab-label-short" aria-hidden="true">Usage</span>
+      </button>
+      <button class="tab-btn" id="tab-btn-storage" data-tab="storage" role="tab" aria-selected="false" aria-controls="tab-storage" aria-label="Storage" title="Storage">
+        <svg class="tab-icon" width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+          <rect x="2" y="3" width="12" height="10" rx="1.6" stroke="currentColor" stroke-width="1.4"/>
+          <path d="M2 8.5h12" stroke="currentColor" stroke-width="1.3"/>
+          <circle cx="11" cy="10.8" r="0.9" fill="currentColor"/>
+        </svg>
+        <span class="tab-label-full">Storage</span><span class="tab-label-short" aria-hidden="true">Storage</span>
+      </button>
+      <button class="tab-btn" id="tab-btn-cleaner" data-tab="cleaner" role="tab" aria-selected="false" aria-controls="tab-cleaner" aria-label="Cleaner" title="Cleaner">
+        <svg class="tab-icon" width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+          <path d="M3 4.5h10M6 4.5V3a1 1 0 0 1 1-1h2a1 1 0 0 1 1 1v1.5M4.5 4.5l.6 8.3a1 1 0 0 0 1 .9h3.8a1 1 0 0 0 1-.9l.6-8.3" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+        <span class="tab-label-full">Cleaner</span><span class="tab-label-short" aria-hidden="true">Cleaner</span>
+      </button>
     </nav>
 
     <!-- Main Scrollable Content -->
@@ -286,8 +317,8 @@
 
         <div class="card usage-toolbar">
           <div class="usage-mode-switch" role="tablist" aria-label="Usage view mode">
-            <button class="btn-ghost active" id="btn-usage-week" type="button">Week</button>
-            <button class="btn-ghost" id="btn-usage-day" type="button">Day</button>
+            <button class="btn-ghost active" id="btn-usage-week" type="button" role="tab" aria-selected="true">Week</button>
+            <button class="btn-ghost" id="btn-usage-day" type="button" role="tab" aria-selected="false">Day</button>
           </div>
           <div id="usage-week-nav" class="usage-nav-group">
             <button class="btn-ghost btn-xs" id="btn-week-prev" type="button" title="Previous week">&lsaquo; Prev</button>
@@ -457,7 +488,7 @@
               <table class="cleaner-table">
                 <thead>
                   <tr>
-                    <th class="col-chk"><input type="checkbox" id="chk-select-all" title="Select all rows on current page" /></th>
+                    <th class="col-chk"><input type="checkbox" id="chk-select-all" title="Select all eligible rows on current page" aria-label="Select all eligible rows on current page" /></th>
                     <th class="col-cat">Category</th>
                     <th class="col-path">Path</th>
                     <th class="col-size">Size</th>
@@ -497,13 +528,13 @@
 
     <!-- Scanned Folders Modal -->
     <div id="folders-modal" class="modal-backdrop hidden">
-      <div class="card modal-box">
+      <div class="card modal-box" role="dialog" aria-modal="true" aria-labelledby="folders-modal-title">
         <div class="modal-head">
           <div>
-            <div class="card-label">Exact Folders Scanned</div>
+            <div class="card-label" id="folders-modal-title">Exact Folders Scanned</div>
             <div class="muted small">Only User Temp and allowlisted Browser Cache subdirectories are scanned.</div>
           </div>
-          <button class="win-btn" id="btn-close-folders" type="button">✕</button>
+          <button class="win-btn" id="btn-close-folders" type="button" aria-label="Close scanned folders modal" title="Close">✕</button>
         </div>
         <div id="folders-modal-list" class="bin-list"></div>
         <div class="modal-foot">
@@ -514,13 +545,13 @@
 
     <!-- Confirm Move to Bin Modal -->
     <div id="confirm-delete-modal" class="modal-backdrop hidden">
-      <div class="card modal-box">
+      <div class="card modal-box" role="dialog" aria-modal="true" aria-labelledby="confirm-delete-title">
         <div class="modal-head">
           <div>
-            <div class="card-label">Confirm Move to Recycle Bin</div>
+            <div class="card-label" id="confirm-delete-title">Confirm Move to Recycle Bin</div>
             <div class="muted small" id="confirm-delete-summary" style="margin-top:4px; color: var(--text-primary);"></div>
           </div>
-          <button class="win-btn" id="btn-close-delete-modal" type="button">✕</button>
+          <button class="win-btn" id="btn-close-delete-modal" type="button" aria-label="Close confirmation modal" title="Close">✕</button>
         </div>
         <div class="muted small">
           Only ticked files will be moved to the Recycle Bin. Files currently in use will be skipped and logged.
@@ -539,13 +570,13 @@
 
     <!-- App Daily History Modal -->
     <div id="app-history-modal" class="modal-backdrop hidden">
-      <div class="card modal-box">
+      <div class="card modal-box" role="dialog" aria-modal="true" aria-labelledby="app-modal-title">
         <div class="modal-head">
           <div>
             <div class="card-label" id="app-modal-title">App Daily History</div>
             <div class="muted small" id="app-modal-sub" style="margin-top:3px;"></div>
           </div>
-          <button class="win-btn" id="btn-close-app-modal" type="button">✕</button>
+          <button class="win-btn" id="btn-close-app-modal" type="button" aria-label="Close app daily history modal" title="Close">✕</button>
         </div>
         <div id="app-modal-list" class="bin-list"></div>
         <div class="modal-foot">
@@ -556,13 +587,13 @@
 
     <!-- Cleaner Log Modal -->
     <div id="log-modal" class="modal-backdrop hidden">
-      <div class="card modal-box">
+      <div class="card modal-box" role="dialog" aria-modal="true" aria-labelledby="log-modal-title">
         <div class="modal-head">
           <div>
-            <div class="card-label">Cleaner Activity Log</div>
+            <div class="card-label" id="log-modal-title">Cleaner Activity Log</div>
             <div class="muted small" id="log-modal-path" style="word-break: break-all;"></div>
           </div>
-          <button class="win-btn" id="btn-close-log" type="button">✕</button>
+          <button class="win-btn" id="btn-close-log" type="button" aria-label="Close cleaner log modal" title="Close">✕</button>
         </div>
         <pre id="log-modal-lines" class="log-pre"></pre>
         <div class="modal-foot">
