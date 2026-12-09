@@ -9,14 +9,23 @@ from pathlib import Path
 import tempfile
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
+from backend import cleaner as cleaner_mod
 from backend.api import LaptopManagerAPI
 from backend.cleaner import (
+    E_ABORT,
     FILE_ATTRIBUTE_REPARSE_POINT,
+    S_OK,
+    TSF_DELETE_RECYCLE_IF_POSSIBLE,
     SandboxCleanerBackend,
     ScanTarget,
+    _is_within_approved_roots,
+    _set_file_created_and_modified,
+    check_recycle_bin_enabled_for_path,
     delete_cleaner_items,
+    evaluate_pre_delete_flags,
+    move_to_recycle_bin_strict,
     scan_targets,
 )
 from backend.telemetry import TelemetrySampler
@@ -43,8 +52,7 @@ class CleanerAuditTests(unittest.TestCase):
         usage = UsageTracker(db_path=tmp_db, seed_boot_uptime=False)
         try:
             with (
-                patch("backend.cleaner.send2trash", side_effect=AssertionError("real send2trash called")),
-                patch("backend.cleaner._default_empty_recycle_bin", side_effect=AssertionError("real SHEmptyRecycleBin called")),
+                patch("backend.cleaner.move_to_recycle_bin_strict", side_effect=AssertionError("real COM recycle called")),
                 patch("backend.cleaner.list_recycle_bin", side_effect=AssertionError("real list_recycle_bin called")),
                 patch("backend.cleaner.build_default_scan_targets", side_effect=AssertionError("real scan targets called")),
             ):
@@ -59,14 +67,10 @@ class CleanerAuditTests(unittest.TestCase):
                 self.assertTrue(dash["cleaner"]["sandbox_mode"])
                 scan_view = api.scan_cleaner()
                 self.assertEqual(scan_view["total_files"], 4)
-                bin_view = api.get_recycle_bin()
-                self.assertEqual(bin_view["recycle_bin_count"], 0)
 
                 del_res = api.delete_selected([scan_view["items"][0]["id"]])
                 self.assertEqual(del_res["moved_count"], 1)
-
-                empty_res = api.empty_recycle_bin()
-                self.assertEqual(empty_res["emptied_count"], 1)
+                self.assertEqual(self.sandbox.list_bin()["recycle_bin_count"], 1)
                 self.assertTrue(self.outside_file.exists())
         finally:
             telemetry.stop()
@@ -172,18 +176,23 @@ class CleanerAuditTests(unittest.TestCase):
         self.assertTrue(junc_file.exists())
 
     def test_skips_files_changed_or_replaced_after_scan(self) -> None:
+        now = time.time()
+        old_ts = now - 95_000
         modified_file = self.sandbox.temp_dir / "modified_after_scan.tmp"
         modified_file.write_bytes(b"v1" * 20)
+        _set_file_created_and_modified(modified_file, old_ts)
         replaced_with_dir = self.sandbox.temp_dir / "replaced_with_dir.tmp"
         replaced_with_dir.write_bytes(b"file" * 10)
+        _set_file_created_and_modified(replaced_with_dir, old_ts)
 
-        scan = scan_targets([ScanTarget("User Temp", self.sandbox.temp_dir)])
+        scan = scan_targets([ScanTarget("User Temp", self.sandbox.temp_dir)], now_ts=now)
         items = scan["items"]
         mod_id = next(i["id"] for i in items if Path(i["path"]) == modified_file)
         dir_id = next(i["id"] for i in items if Path(i["path"]) == replaced_with_dir)
 
-        # Mutate file contents/size and replace second file with a directory AFTER scan
+        # Mutate file contents/size (keeping timestamps old) and replace second file with a directory AFTER scan
         modified_file.write_bytes(b"v2-changed-content" * 30)
+        _set_file_created_and_modified(modified_file, old_ts)
         replaced_with_dir.unlink()
         replaced_with_dir.mkdir()
         (replaced_with_dir / "inner.txt").write_text("keep", encoding="utf-8")
@@ -194,6 +203,7 @@ class CleanerAuditTests(unittest.TestCase):
             trash_fn=self.sandbox.move_to_mock_bin,
             log_path=self.sandbox.log_path,
             allowed_roots=[self.sandbox.temp_dir, self.sandbox.cache_dir],
+            now_ts=now,
         )
 
         self.assertEqual(res["moved_count"], 0)
@@ -231,10 +241,14 @@ class CleanerAuditTests(unittest.TestCase):
         self.assertTrue(target_file.exists())
 
     def test_combined_counts_moved_skipped_failed_with_reasons(self) -> None:
+        now = time.time()
+        old_ts = now - 95_000
         locked = self.sandbox.temp_dir / "locked.tmp"
         locked.write_bytes(b"L" * 100)
+        _set_file_created_and_modified(locked, old_ts)
         changed = self.sandbox.temp_dir / "changed.tmp"
         changed.write_bytes(b"C" * 100)
+        _set_file_created_and_modified(changed, old_ts)
         ok_file = self.sandbox.temp_dir / "dummy_shader_cache.tmp"
 
         scan = self.sandbox.scan()
@@ -254,8 +268,9 @@ class CleanerAuditTests(unittest.TestCase):
             }
         )
 
-        # Mutate changed file after scan
+        # Mutate changed file after scan (keeping timestamps old so changed-after-scan triggers)
         changed.write_bytes(b"C" * 250)
+        _set_file_created_and_modified(changed, old_ts)
 
         # Hold exclusive lock on locked file
         k32 = ctypes.windll.kernel32
@@ -269,6 +284,7 @@ class CleanerAuditTests(unittest.TestCase):
                 trash_fn=self.sandbox.move_to_mock_bin,
                 log_path=self.sandbox.log_path,
                 allowed_roots=[self.sandbox.temp_dir, self.sandbox.cache_dir],
+                now_ts=now,
             )
         finally:
             k32.CloseHandle(handle)
@@ -335,6 +351,169 @@ class CleanerAuditTests(unittest.TestCase):
         self.assertEqual(res["failed_reasons"], {"Protected app path": 2})
         self.assertTrue(mei_file.exists())
         self.assertTrue(wv_file.exists())
+
+    def test_empty_permanently_and_legacy_send2trash_removed(self) -> None:
+        html = Path("ui/index.html").read_text(encoding="utf-8")
+        js = Path("ui/app.js").read_text(encoding="utf-8")
+        cleaner_src = Path("backend/cleaner.py").read_text(encoding="utf-8")
+        self.assertNotIn("Empty Permanently", html)
+        self.assertNotIn("btn-confirm-empty-bin", html)
+        self.assertNotIn("bin-modal", html)
+        self.assertNotIn("empty_recycle_bin", js)
+        self.assertNotIn("SHEmptyRecycleBinW", cleaner_src)
+        self.assertNotIn("send2trash", cleaner_src)
+
+    def test_pre_delete_sink_aborts_without_recycle_flag_and_bin_disabled_refused(self) -> None:
+        # 1. PreDeleteItem decision helper aborts unless TSF_DELETE_RECYCLE_IF_POSSIBLE is set
+        hr_no_recycle, msg_no_recycle = evaluate_pre_delete_flags(0x202)
+        self.assertEqual(hr_no_recycle, E_ABORT)
+        self.assertIn("TSF_DELETE_RECYCLE_IF_POSSIBLE", msg_no_recycle or "")
+
+        hr_ok, msg_ok = evaluate_pre_delete_flags(0x202 | TSF_DELETE_RECYCLE_IF_POSSIBLE)
+        self.assertEqual(hr_ok, S_OK)
+        self.assertIsNone(msg_ok)
+
+        # 2. BitBucket registry disabled check refuses before calling COM IFileOperation
+        test_file = self.sandbox.temp_dir / "old_test.tmp"
+        test_file.write_bytes(b"data")
+
+        fake_key = MagicMock()
+        fake_key.__enter__.return_value = fake_key
+        with (
+            patch("backend.cleaner.kernel32.GetDriveTypeW", return_value=3),
+            patch("backend.cleaner.kernel32.GetVolumePathNameW", return_value=0),
+            patch(
+                "backend.cleaner.kernel32.GetVolumeNameForVolumeMountPointW",
+                side_effect=lambda _m, buf, _l: setattr(buf, "value", r"\\?\Volume{11111111-2222-3333-4444-555555555555}" + "\\") or 1,
+            ),
+            patch("backend.cleaner.winreg.OpenKey", return_value=fake_key),
+            patch("backend.cleaner.winreg.QueryValueEx", return_value=(1, 4)),  # NukeOnDelete = 1
+        ):
+            ok_bin, err_bin = check_recycle_bin_enabled_for_path(test_file, 4)
+            self.assertFalse(ok_bin)
+            self.assertIn("Recycle Bin disabled", err_bin or "")
+
+        # Non-fixed drive refused
+        with patch("backend.cleaner.kernel32.GetDriveTypeW", return_value=2):
+            ok_rem, err_rem = check_recycle_bin_enabled_for_path(test_file, 4)
+            self.assertFalse(ok_rem)
+            self.assertIn("non-fixed drive", err_rem or "")
+
+        # 3. delete_cleaner_items refuses when bin_policy_fn returns disabled without touching file
+        now = time.time()
+        _set_file_created_and_modified(test_file, now - 95_000)
+        scan = scan_targets([ScanTarget("User Temp", self.sandbox.temp_dir)], now_ts=now)
+        tid = next(i["id"] for i in scan["items"] if Path(i["path"]) == test_file)
+        with (
+            patch("os.unlink", side_effect=AssertionError("os.unlink forbidden")),
+            patch("os.remove", side_effect=AssertionError("os.remove forbidden")),
+        ):
+            res = delete_cleaner_items(
+                item_ids=[tid],
+                scanned_items=scan["items"],
+                trash_fn=self.sandbox.move_to_mock_bin,
+                log_path=self.sandbox.log_path,
+                allowed_roots=[self.sandbox.temp_dir],
+                bin_policy_fn=lambda _p, _s: (False, "Recycle Bin disabled for drive C:\\"),
+                now_ts=now,
+            )
+        self.assertEqual(res["moved_count"], 0)
+        self.assertEqual(res["failed_count"], 1)
+        self.assertTrue(test_file.exists())
+
+        # 4. Real COM IFileOperation + PreDeleteItem sink cleanly aborts on force_abort without deleting file
+        with self.assertRaises(PermissionError):
+            move_to_recycle_bin_strict(
+                str(test_file),
+                size_bytes=4,
+                bin_policy_fn=lambda _p, _s: (True, None),
+                force_abort_after_flag_check=True,
+            )
+        self.assertTrue(test_file.exists())
+
+    def test_temp_24h_created_or_modified_enforced_on_delete(self) -> None:
+        now = time.time()
+        old_ts = now - 172_800  # 48h ago
+
+        # File A: old mtime (48h), NEW ctime (<24h) -> extracted installer payload -> MUST SKIP
+        a = self.sandbox.temp_dir / "extracted_new_ctime.tmp"
+        a.write_bytes(b"AAAA")
+        os.utime(a, (old_ts, old_ts))
+
+        # File B: old ctime (48h) AND old mtime (48h) -> eligible to move
+        b = self.sandbox.temp_dir / "old_both.tmp"
+        b.write_bytes(b"BBBB")
+        _set_file_created_and_modified(b, old_ts)
+
+        # File C: old ctime (48h) then modified recently (<24h) -> MUST SKIP
+        c = self.sandbox.temp_dir / "touched_new_mtime.tmp"
+        c.write_bytes(b"CCCC")
+        _set_file_created_and_modified(c, old_ts)
+        os.utime(c, (now - 100, now - 100))
+
+        scan = scan_targets([ScanTarget("User Temp", self.sandbox.temp_dir)], now_ts=now)
+        by_p = {Path(i["path"]): i["id"] for i in scan["items"]}
+
+        res = delete_cleaner_items(
+            item_ids=[by_p[a], by_p[b], by_p[c]],
+            scanned_items=scan["items"],
+            trash_fn=self.sandbox.move_to_mock_bin,
+            log_path=self.sandbox.log_path,
+            allowed_roots=[self.sandbox.temp_dir],
+            now_ts=now,
+        )
+        self.assertEqual(res["moved_count"], 1)
+        self.assertEqual(res["skipped_count"], 2)
+        self.assertEqual(res["skipped_reasons"], {"Temp file newer than 24h (created or modified)": 2})
+        self.assertTrue(a.exists())
+        self.assertFalse(b.exists())
+        self.assertTrue(c.exists())
+
+    def test_ancestor_junctions_and_long_path_or_unknown_in_use_skipped(self) -> None:
+        # 1. Ancestor folder ABOVE matching_root having a reparse point must still be blocked
+        nested_root = self.sandbox.temp_dir / "AncestorDir" / "SubRoot"
+        nested_root.mkdir(parents=True)
+        old_f = nested_root / "old.tmp"
+        old_f.write_bytes(b"ok")
+        ancestor = self.sandbox.temp_dir / "AncestorDir"
+
+        with patch(
+            "backend.cleaner.is_reparse_or_symlink",
+            side_effect=lambda p: Path(p) == ancestor,
+        ):
+            ok, err = _is_within_approved_roots(old_f, [nested_root.resolve()])
+            self.assertFalse(ok)
+            self.assertIn("junction", (err or "").lower())
+
+        # 2. Long path CreateFileW probe uses \\?\ prefix and skips if in-use status is indeterminate
+        now = time.time()
+        _set_file_created_and_modified(old_f, now - 95_000)
+        scan = scan_targets([ScanTarget("User Temp", self.sandbox.temp_dir)], now_ts=now)
+        fid = next(i["id"] for i in scan["items"] if Path(i["path"]) == old_f)
+
+        seen_paths: list[str] = []
+
+        def fake_create_file(lp_path, *_args):
+            seen_paths.append(str(lp_path))
+            return wintypes.HANDLE(-1).value
+
+        with (
+            patch("backend.cleaner.kernel32.CreateFileW", side_effect=fake_create_file),
+            patch("backend.cleaner.kernel32.GetLastError", return_value=5),  # ERROR_ACCESS_DENIED (indeterminate)
+        ):
+            res = delete_cleaner_items(
+                item_ids=[fid],
+                scanned_items=scan["items"],
+                trash_fn=self.sandbox.move_to_mock_bin,
+                log_path=self.sandbox.log_path,
+                allowed_roots=[self.sandbox.temp_dir],
+                now_ts=now,
+            )
+        self.assertEqual(res["moved_count"], 0)
+        self.assertEqual(res["skipped_count"], 1)
+        self.assertTrue(any("In-use check indeterminate" in k for k in res["skipped_reasons"]))
+        self.assertTrue(seen_paths[0].startswith("\\\\?\\"))
+        self.assertTrue(old_f.exists())
 
 
 if __name__ == "__main__":

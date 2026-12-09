@@ -13,8 +13,11 @@ from unittest.mock import MagicMock, patch
 from backend.api import LaptopManagerAPI
 from backend.cleaner import (
     FILE_ATTRIBUTE_REPARSE_POINT,
+    ScanTarget,
+    _set_file_created_and_modified,
     build_default_scan_targets,
     detect_running_browsers,
+    detect_running_installers,
     is_reparse_or_symlink,
     list_recycle_bin,
     paginate_items,
@@ -191,6 +194,48 @@ class CleanerScanTests(unittest.TestCase):
         self.assertIsInstance(info["recycle_bin_count"], int)
         self.assertGreaterEqual(info["recycle_bin_count"], 0)
         self.assertIsInstance(info["recycle_bin_items"], list)
+
+    def test_temp_env_override_ignored_and_only_localappdata_temp_scanned(self) -> None:
+        redirected = self.root / "RedirectedDriveOrDocs"
+        redirected.mkdir()
+        (redirected / "important.dat").write_bytes(b"keep")
+        with patch.dict(
+            os.environ,
+            {
+                "LOCALAPPDATA": str(self.lad),
+                "TEMP": str(redirected),
+                "TMP": str(redirected),
+                "APPDATA": str(self.root / "Roaming"),
+            },
+        ):
+            targets = build_default_scan_targets()
+        paths = [Path(t.path) for t in targets]
+        self.assertEqual(paths, [self.temp_dir])
+        self.assertNotIn(redirected, paths)
+
+    def test_detects_running_installers_and_temp_24h_created_plus_modified(self) -> None:
+        p1 = MagicMock(info={"name": "msiexec.exe"})
+        p2 = MagicMock(info={"name": "GameSetup.exe"})
+        p3 = MagicMock(info={"name": "explorer.exe"})
+        with patch("backend.cleaner.psutil.process_iter", return_value=[p1, p2, p3]):
+            self.assertEqual(detect_running_installers(), ["GameSetup.exe", "msiexec.exe"])
+
+        # Extracted installer file with old modified timestamp (48h) but NEW created time (<24h)
+        extracted = self.temp_dir / "extracted_old_mtime_new_ctime.tmp"
+        extracted.write_bytes(b"payload")
+        now = time.time()
+        os.utime(extracted, (now - 172800, now - 172800))  # 48h old mtime, ctime remains ~now
+
+        old_both = self.temp_dir / "genuinely_old.tmp"
+        old_both.write_bytes(b"stale")
+        _set_file_created_and_modified(old_both, now - 95_000)
+
+        res = scan_targets([ScanTarget("User Temp", self.temp_dir)], now_ts=now)
+        by_path = {Path(i["path"]): i for i in res["items"]}
+        self.assertFalse(by_path[extracted]["older_than_24h"])
+        self.assertTrue(by_path[extracted]["temp_protected_recent"])
+        self.assertTrue(by_path[old_both]["older_than_24h"])
+        self.assertFalse(by_path[old_both]["temp_protected_recent"])
 
 
 if __name__ == "__main__":

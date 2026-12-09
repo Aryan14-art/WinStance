@@ -6,14 +6,16 @@ import ctypes
 from ctypes import wintypes
 from pathlib import Path
 import tempfile
+import time
 import unittest
 
+from backend import cleaner as cleaner_mod
 from backend.api import LaptopManagerAPI
 from backend.cleaner import (
     SandboxCleanerBackend,
     ScanTarget,
+    _set_file_created_and_modified,
     delete_cleaner_items,
-    empty_recycle_bin,
     is_file_in_use,
     read_cleaner_log,
     scan_targets,
@@ -66,10 +68,12 @@ class CleanerDeleteSandboxTests(unittest.TestCase):
         self.assertTrue(any("SUMMARY_MOVE_TO_BIN" in line for line in log_lines))
 
     def test_skips_file_in_use_and_logs(self) -> None:
+        now = time.time()
         locked_file = self.sandbox.temp_dir / "locked_in_use.tmp"
         locked_file.write_bytes(b"locked" * 50)
+        _set_file_created_and_modified(locked_file, now - 95_000)
 
-        scan = scan_targets([ScanTarget("User Temp", self.sandbox.temp_dir)])
+        scan = scan_targets([ScanTarget("User Temp", self.sandbox.temp_dir)], now_ts=now)
         locked_item = next(i for i in scan["items"] if Path(i["path"]) == locked_file)
 
         # Open an exclusive Windows handle simulating an active app lock
@@ -84,6 +88,7 @@ class CleanerDeleteSandboxTests(unittest.TestCase):
                 scanned_items=scan["items"],
                 trash_fn=self.sandbox.move_to_mock_bin,
                 log_path=self.sandbox.log_path,
+                now_ts=now,
             )
             self.assertEqual(res["deleted_count"], 0)
             self.assertEqual(res["skipped_in_use"], 1)
@@ -94,7 +99,7 @@ class CleanerDeleteSandboxTests(unittest.TestCase):
         log_lines = read_cleaner_log(log_path=self.sandbox.log_path)
         self.assertTrue(any("SKIPPED_IN_USE" in line for line in log_lines))
 
-    def test_empty_mocked_recycle_bin_and_api_flow(self) -> None:
+    def test_mocked_move_to_bin_flow_and_no_empty_bin_api(self) -> None:
         tmp_db = self.sandbox_root / "u.db"
         telemetry = TelemetrySampler(10)
         usage = UsageTracker(db_path=tmp_db, seed_boot_uptime=False)
@@ -107,37 +112,26 @@ class CleanerDeleteSandboxTests(unittest.TestCase):
                 sandbox_cleaner=self.sandbox,
             )
 
+            self.assertFalse(hasattr(api, "empty_recycle_bin"))
+            self.assertFalse(hasattr(api, "get_recycle_bin"))
+            self.assertFalse(hasattr(cleaner_mod, "empty_recycle_bin"))
+            self.assertFalse(hasattr(cleaner_mod, "_default_empty_recycle_bin"))
+
             scan_view = api.scan_cleaner()
             self.assertTrue(scan_view["sandbox_mode"])
             self.assertEqual(scan_view["total_files"], 4)
-            self.assertEqual(scan_view["recycle_bin_count"], 0)
 
-            first_id = scan_view["items"][0]["id"]
+            first_id = scan_view["items"][0]["id"]  # Chrome Cache item (not recent Temp)
             del_res = api.delete_selected([first_id])
             self.assertEqual(del_res["deleted_count"], 1)
             self.assertEqual(del_res["cleaner"]["total_files"], 3)
-            self.assertEqual(del_res["cleaner"]["recycle_bin_count"], 1)
-
-            empty_res = api.empty_recycle_bin()
-            self.assertTrue(empty_res["ok"])
-            self.assertEqual(empty_res["emptied_count"], 1)
-            self.assertEqual(empty_res["recycle_bin_count"], 0)
-            self.assertEqual(empty_res["cleaner"]["recycle_bin_count"], 0)
+            self.assertEqual(self.sandbox.list_bin()["recycle_bin_count"], 1)
 
             log_res = api.get_cleaner_log()
-            self.assertTrue(any("EMPTY_BIN_PERMANENT" in l for l in log_res["lines"]))
+            self.assertTrue(any("MOVED_TO_BIN" in l for l in log_res["lines"]))
         finally:
             telemetry.stop()
             usage.stop()
-
-    def test_empty_recycle_bin_when_already_empty(self) -> None:
-        res = empty_recycle_bin(
-            empty_fn=self.sandbox.empty_mock_bin,
-            bin_reader=self.sandbox.list_bin,
-            log_path=self.sandbox.log_path,
-        )
-        self.assertTrue(res["ok"])
-        self.assertEqual(res["emptied_count"], 0)
 
 
 if __name__ == "__main__":

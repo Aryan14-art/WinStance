@@ -765,14 +765,15 @@ function renderCleanerDetails() {
 
 function syncSelectAllCheckbox(visibleItems) {
   const chkAll = document.getElementById("chk-select-all");
-  if (!visibleItems.length) {
+  const eligible = visibleItems.filter((i) => !i.temp_protected_recent);
+  if (!eligible.length) {
     chkAll.checked = false;
     chkAll.indeterminate = false;
     return;
   }
-  const checkedCount = visibleItems.filter((i) => selectedCleanerMap.has(i.id)).length;
-  chkAll.checked = checkedCount === visibleItems.length;
-  chkAll.indeterminate = checkedCount > 0 && checkedCount < visibleItems.length;
+  const checkedCount = eligible.filter((i) => selectedCleanerMap.has(i.id)).length;
+  chkAll.checked = checkedCount === eligible.length;
+  chkAll.indeterminate = checkedCount > 0 && checkedCount < eligible.length;
 }
 
 function updateSelectionSummary() {
@@ -857,6 +858,20 @@ function renderBrowserWarning(cleaner) {
     `Running browser warning: ${running.join(", ")} ${running.length === 1 ? "is" : "are"} currently open — active cache files may be in use until closed.`;
 }
 
+function renderInstallerWarning(cleaner) {
+  const warnEl = document.getElementById("cleaner-installer-warn");
+  if (!warnEl) return;
+  const running = cleaner.running_installers || [];
+  if (!running.length) {
+    warnEl.classList.add("hidden");
+    warnEl.textContent = "";
+    return;
+  }
+  warnEl.classList.remove("hidden");
+  warnEl.textContent =
+    `Installer or setup process running (${running.join(", ")}) — Temp files from the last 24 hours are protected, and it is safest to finish setup before cleaning.`;
+}
+
 function renderScannedFoldersModal(cleaner) {
   const folders = cleaner.scanned_folders || [];
   const btnFolders = document.getElementById("btn-view-folders");
@@ -899,13 +914,8 @@ function renderCleaner(data) {
     labelEl.textContent = cleaner.mode;
   }
 
-  const binCount = cleaner.recycle_bin_count || 0;
-  const binLbl = document.getElementById("btn-bin-label");
-  if (binLbl) binLbl.textContent = `View Recycle Bin (${binCount})`;
-  else document.getElementById("btn-empty-bin").textContent = `View Recycle Bin (${binCount})`;
-  document.getElementById("btn-confirm-empty-bin").disabled = binCount === 0 || !cleaner.deletion_enabled;
-
   renderBrowserWarning(cleaner);
+  renderInstallerWarning(cleaner);
   renderCategoryPills(cleaner);
   renderScannedFoldersModal(cleaner);
 
@@ -914,7 +924,7 @@ function renderCleaner(data) {
   if (!visibleItems.length) {
     const emptyMsg = cleaner.scanned
       ? "No files match this filter."
-      : "Click Scan to inspect User Temp and Browser Cache folders (nothing is pre-selected).";
+      : "Click Scan to inspect %LOCALAPPDATA%\\Temp and Browser Cache folders (nothing is pre-selected).";
     tbody.innerHTML = `
       <tr>
         <td colspan="5" style="text-align:center; padding: 24px 12px; color: var(--text-muted);">
@@ -926,11 +936,17 @@ function renderCleaner(data) {
     tbody.innerHTML = visibleItems
       .map((item) => {
         const checked = selectedCleanerMap.has(item.id) ? "checked" : "";
+        const disabledAttr = item.temp_protected_recent
+          ? 'disabled title="Protected: Temp file created or modified within 24 hours"'
+          : "";
         const rowCls = item.id === inspectedCleanerId ? "row-inspected" : "";
+        const catLabel = item.temp_protected_recent
+          ? `${escapeHtml(item.category)} · &lt;24h`
+          : escapeHtml(item.category);
         return `
           <tr class="${rowCls}" data-id="${escapeHtml(item.id)}">
-            <td><input type="checkbox" class="cleaner-chk" data-id="${escapeHtml(item.id)}" ${checked} /></td>
-            <td><span class="badge-muted">${escapeHtml(item.category)}</span></td>
+            <td><input type="checkbox" class="cleaner-chk" data-id="${escapeHtml(item.id)}" ${checked} ${disabledAttr} /></td>
+            <td><span class="badge-muted">${catLabel}</span></td>
             <td class="path-cell" title="${escapeHtml(item.path)}">${escapeHtml(item.path)}</td>
             <td style="text-align:right;">${formatBytes(item.size_bytes)}</td>
             <td class="date-cell" style="text-align:right; color: var(--text-secondary);">${escapeHtml(item.modified)}</td>
@@ -944,7 +960,10 @@ function renderCleaner(data) {
     row.addEventListener("click", (e) => {
       if (e.target.closest("input[type='checkbox']")) return;
       inspectedCleanerId = row.dataset.id;
-      renderCleaner(state);
+      tbody.querySelectorAll("tr[data-id]").forEach((r) => {
+        r.classList.toggle("row-inspected", r.dataset.id === inspectedCleanerId);
+      });
+      renderCleanerDetails();
     });
   });
 
@@ -952,11 +971,18 @@ function renderCleaner(data) {
     chk.addEventListener("change", (e) => {
       const id = e.target.dataset.id;
       const itemObj = visibleItems.find((x) => x.id === id);
+      if (itemObj?.temp_protected_recent) {
+        e.target.checked = false;
+        return;
+      }
       inspectedCleanerId = id;
       if (e.target.checked && itemObj) selectedCleanerMap.set(id, itemObj);
       else selectedCleanerMap.delete(id);
+      tbody.querySelectorAll("tr[data-id]").forEach((r) => {
+        r.classList.toggle("row-inspected", r.dataset.id === inspectedCleanerId);
+      });
+      renderCleanerDetails();
       updateSelectionSummary();
-      renderCleaner(state);
     });
   });
 
@@ -969,45 +995,6 @@ function renderCleaner(data) {
     : "Page 1 of 1";
   document.getElementById("btn-page-prev").disabled = !cleaner.scanned || cleanerPage <= 1;
   document.getElementById("btn-page-next").disabled = !cleaner.scanned || cleanerPage >= totalPages;
-
-  const binItems = cleaner.recycle_bin_items || [];
-  const binWarn = document.getElementById("bin-modal-warn");
-  const binCapNote = document.getElementById("bin-modal-cap-note");
-  if (binWarn) {
-    binWarn.textContent = binCount > 0
-      ? `Warning: Emptying the Recycle Bin permanently deletes all ${binCount.toLocaleString()} ${binCount === 1 ? "item" : "items"} (${formatBytes(cleaner.recycle_bin_size_bytes || 0)}).`
-      : "Recycle Bin is currently empty.";
-  }
-  if (binCapNote) {
-    if (binCount > binItems.length) {
-      binCapNote.textContent = `Showing ${binItems.length.toLocaleString()} of ${binCount.toLocaleString()} items`;
-      binCapNote.classList.remove("hidden");
-    } else {
-      binCapNote.textContent = "";
-      binCapNote.classList.add("hidden");
-    }
-  }
-  const binList = document.getElementById("bin-modal-list");
-  if (!binItems.length) {
-    binList.innerHTML = `<div class="muted small" style="padding: 12px 4px;">Recycle Bin is empty.</div>`;
-  } else {
-    binList.innerHTML = binItems
-      .map(
-        (b) => `
-        <div class="bin-item">
-          <div class="min-w-0">
-            <div>${escapeHtml(b.name)}</div>
-            <div class="muted small" style="word-break: break-all;">${escapeHtml(b.original_path)}</div>
-          </div>
-          <div style="text-align:right; flex-shrink:0;">
-            <div>${formatBytes(b.size_bytes)}</div>
-            <div class="muted small">${escapeHtml(b.deleted_at)}</div>
-          </div>
-        </div>
-      `
-      )
-      .join("");
-  }
 
   renderCleanerDetails();
   updateSelectionSummary();
@@ -1237,7 +1224,7 @@ function wireEvents() {
     if (!state) return;
     const pageItems = getVisibleCleanerItems();
     pageItems.forEach((i) => {
-      if (e.target.checked) selectedCleanerMap.set(i.id, i);
+      if (e.target.checked && !i.temp_protected_recent) selectedCleanerMap.set(i.id, i);
       else selectedCleanerMap.delete(i.id);
     });
     renderCleaner(state);
@@ -1350,42 +1337,6 @@ function wireEvents() {
     }
   });
 
-  document.getElementById("btn-empty-bin").addEventListener("click", async () => {
-    if (window.pywebview?.api && state) {
-      const binInfo = await window.pywebview.api.get_recycle_bin();
-      state.cleaner = { ...state.cleaner, ...binInfo };
-      renderCleaner(state);
-    }
-    document.getElementById("bin-modal").classList.remove("hidden");
-  });
-
-  document.getElementById("btn-confirm-empty-bin").addEventListener("click", async () => {
-    if (!window.pywebview?.api) return;
-    const btn = document.getElementById("btn-confirm-empty-bin");
-    btn.disabled = true;
-    btn.textContent = "Emptying...";
-    try {
-      const res = await window.pywebview.api.empty_recycle_bin(
-        cleanerPage,
-        CLEANER_PAGE_SIZE,
-        cleanerCategory,
-        cleanerFilter24h
-      );
-      document.getElementById("bin-modal").classList.add("hidden");
-      if (state && res.cleaner) {
-        state.cleaner = res.cleaner;
-        renderCleaner(state);
-      }
-      if (res.ok) {
-        showToast(`Permanently emptied ${res.emptied_count} items (${formatBytes(res.emptied_bytes || 0)}).`);
-      } else {
-        showToast(`Could not empty Recycle Bin: ${res.error || "Unknown error"}`);
-      }
-    } finally {
-      btn.textContent = "Empty Permanently";
-    }
-  });
-
   document.getElementById("btn-view-log").addEventListener("click", async () => {
     if (window.pywebview?.api) {
       const logData = await window.pywebview.api.get_cleaner_log();
@@ -1403,14 +1354,6 @@ function wireEvents() {
   document.getElementById("btn-ok-log").addEventListener("click", () => {
     document.getElementById("log-modal").classList.add("hidden");
   });
-
-  document.getElementById("btn-close-modal").addEventListener("click", () => {
-    document.getElementById("bin-modal").classList.add("hidden");
-  });
-
-  document.getElementById("btn-cancel-bin").addEventListener("click", () => {
-    document.getElementById("bin-modal").classList.add("hidden");
-  });
 }
 
 async function refreshLiveSections() {
@@ -1425,8 +1368,10 @@ async function refreshLiveSections() {
       state.cleaner = {
         ...prevCleaner,
         running_browsers: fresh.cleaner?.running_browsers || prevCleaner.running_browsers,
+        running_installers: fresh.cleaner?.running_installers || prevCleaner.running_installers,
       };
       renderBrowserWarning(state.cleaner);
+      renderInstallerWarning(state.cleaner);
     }
     renderOverview(state);
     renderPerformance(state);

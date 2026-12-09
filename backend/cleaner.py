@@ -18,26 +18,46 @@ import sys
 import time
 from typing import Any, Callable, Iterable, Optional
 
+import winreg
+
 import psutil
-from send2trash import send2trash
 
 from backend.config import get_data_dir, get_resource_dir
 
+ole32 = ctypes.windll.ole32
 kernel32 = ctypes.windll.kernel32
 shell32 = ctypes.windll.shell32
 
 FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
 FILE_ATTRIBUTE_NORMAL = 0x00000080
 GENERIC_READ = 0x80000000
+GENERIC_WRITE = 0x40000000
+FILE_SHARE_READ = 0x00000001
+FILE_SHARE_WRITE = 0x00000002
 OPEN_EXISTING = 3
 ERROR_SHARING_VIOLATION = 32
 INVALID_HANDLE_VALUE = wintypes.HANDLE(-1).value
 CREATE_NO_WINDOW = 0x08000000
 DEFAULT_PAGE_SIZE = 100
+TEMP_MIN_AGE_SECONDS = 86400.0  # 24 hours (created AND modified must both exceed 24h)
 
-SHERB_NOCONFIRMATION = 0x00000001
-SHERB_NOPROGRESSUI = 0x00000002
-SHERB_NOSOUND = 0x00000004
+DRIVE_FIXED = 3
+
+# Win32 COM IFileOperation / IFileOperationProgressSink constants
+S_OK = 0
+E_NOINTERFACE = -2147467262  # 0x80004002
+E_ABORT = -2147467260        # 0x80004004
+CLSCTX_INPROC_SERVER = 0x1
+CLSCTX_LOCAL_SERVER = 0x4
+COINIT_APARTMENTTHREADED = 0x2
+FOF_SILENT = 0x0004
+FOF_NOCONFIRMATION = 0x0010
+FOF_ALLOWUNDO = 0x0040
+FOF_NOERRORUI = 0x0400
+FOFX_RECYCLEONDELETE = 0x00080000
+FOFX_EARLYFAILURE = 0x01000000
+FOFX_ADDUNDORECORD = 0x20000000
+TSF_DELETE_RECYCLE_IF_POSSIBLE = 0x0080
 
 SHORTCUT_EXTENSIONS = {".lnk", ".url"}
 
@@ -106,6 +126,15 @@ BROWSER_PROCESS_MAP = {
     "firefox.exe": "Firefox",
     "opera.exe": "Opera",
     "vivaldi.exe": "Vivaldi",
+}
+
+INSTALLER_EXACT_EXES = {
+    "msiexec.exe",
+    "winget.exe",
+    "wusa.exe",
+    "setup.exe",
+    "setup.tmp",
+    "unins000.exe",
 }
 
 
@@ -238,16 +267,39 @@ def is_forbidden_path(path: Path) -> bool:
     if parts_lower & FORBIDDEN_BROWSER_DIRS:
         return True
     if parts_lower & FORBIDDEN_USER_DIRS:
-        if "appdata" not in parts_lower and "test_sandbox" not in parts_lower:
+        if "test_sandbox" not in parts_lower:
             return True
     return False
 
 
-def is_file_in_use(path: Path) -> bool:
-    """Return True if another process holds an open handle on the file (share=0 probe)."""
+def _to_win32_long_path(path: Path) -> str:
+    """Convert path to a Win32 \\\\?\\ extended path for APIs supporting long paths."""
+    raw = os.path.abspath(str(path))
+    if raw.startswith("\\\\?\\"):
+        return raw
+    if raw.startswith("\\\\"):
+        return "\\\\?\\UNC\\" + raw[2:]
+    return "\\\\?\\" + raw
+
+
+def _has_no_reparse_ancestors(path: Path) -> bool:
+    """Return True iff path and every existing parent folder up to drive root have no reparse points."""
+    cur = path
+    while True:
+        if cur.exists() and is_reparse_or_symlink(cur):
+            return False
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+    return True
+
+
+def _probe_file_in_use(path: Path) -> tuple[bool, Optional[int]]:
+    """Probe exclusive access using long-path-safe CreateFileW; skip if in use OR status unknown."""
     kernel32.CreateFileW.restype = wintypes.HANDLE
+    long_p = _to_win32_long_path(path)
     handle = kernel32.CreateFileW(
-        str(path),
+        long_p,
         GENERIC_READ,
         0,  # exclusive check: fails with ERROR_SHARING_VIOLATION if open anywhere
         None,
@@ -256,10 +308,16 @@ def is_file_in_use(path: Path) -> bool:
         None,
     )
     if handle == INVALID_HANDLE_VALUE:
-        err = kernel32.GetLastError()
-        return err == ERROR_SHARING_VIOLATION
+        err = int(kernel32.GetLastError())
+        return True, (err if err != 0 else -1)
     kernel32.CloseHandle(handle)
-    return False
+    return False, None
+
+
+def is_file_in_use(path: Path) -> bool:
+    """Return True if file is open elsewhere OR in-use status cannot be determined."""
+    blocked, _ = _probe_file_in_use(path)
+    return blocked
 
 
 def detect_running_browsers() -> list[str]:
@@ -275,13 +333,33 @@ def detect_running_browsers() -> list[str]:
     return sorted(running)
 
 
+def detect_running_installers() -> list[str]:
+    """Return sorted executable names of running installer or setup processes."""
+    found: set[str] = set()
+    try:
+        for proc in psutil.process_iter(["name"]):
+            raw_name = proc.info.get("name") or ""
+            low = raw_name.lower()
+            if not low:
+                continue
+            if (
+                low in INSTALLER_EXACT_EXES
+                or (low.endswith(".exe") and ("setup" in low or "installer" in low or low.startswith("unins")))
+            ):
+                found.add(raw_name)
+    except Exception:
+        pass
+    return sorted(found)
+
+
 def build_default_scan_targets(
     local_app_data: Optional[Path] = None,
     temp_dir: Optional[Path] = None,
 ) -> list[ScanTarget]:
-    """Build the strictly allowlisted list of User Temp and Browser Cache directories."""
+    """Build the strictly allowlisted list of %LOCALAPPDATA%\\Temp and Browser Cache directories."""
     lad = local_app_data or Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
-    tmp = temp_dir or Path(os.environ.get("TEMP") or (lad / "Temp"))
+    # Always ignore os.environ['TEMP'] so redirected TEMP can never expose arbitrary drives/folders
+    tmp = temp_dir if temp_dir is not None else (lad / "Temp")
 
     targets: list[ScanTarget] = []
     seen_resolved: set[str] = set()
@@ -290,7 +368,7 @@ def build_default_scan_targets(
     def add_target(category: str, candidate: Path) -> None:
         if (
             not candidate.exists()
-            or is_reparse_or_symlink(candidate)
+            or not _has_no_reparse_ancestors(candidate)
             or is_forbidden_path(candidate)
             or is_app_protected_path(candidate, protected_roots)
         ):
@@ -307,7 +385,6 @@ def build_default_scan_targets(
         targets.append(ScanTarget(category=category, path=candidate))
 
     add_target("User Temp", tmp)
-    add_target("User Temp", lad / "Temp")
 
     chromium_roots = [
         ("Edge Cache", lad / "Microsoft" / "Edge" / "User Data"),
@@ -387,7 +464,7 @@ def scan_targets(
     for target in target_list:
         if (
             not target.path.exists()
-            or is_reparse_or_symlink(target.path)
+            or not _has_no_reparse_ancestors(target.path)
             or is_forbidden_path(target.path)
             or is_app_protected_path(target.path, protected_roots)
         ):
@@ -426,6 +503,10 @@ def scan_targets(
 
                         size_bytes = int(st.st_size)
                         mtime_ts = float(st.st_mtime)
+                        ctime_ts = float(st.st_ctime)
+                        is_old_24h = ((now - mtime_ts) >= TEMP_MIN_AGE_SECONDS) and (
+                            (now - ctime_ts) >= TEMP_MIN_AGE_SECONDS
+                        )
                         total_files += 1
                         total_bytes += size_bytes
 
@@ -443,7 +524,11 @@ def scan_targets(
                                 "size_bytes": size_bytes,
                                 "modified": datetime.fromtimestamp(mtime_ts).strftime("%Y-%m-%d %H:%M"),
                                 "mtime_ts": mtime_ts,
-                                "older_than_24h": (now - mtime_ts) >= 86400.0,
+                                "ctime_ts": ctime_ts,
+                                "older_than_24h": is_old_24h,
+                                "temp_protected_recent": bool(
+                                    target.category == "User Temp" and not is_old_24h
+                                ),
                             }
                         )
             except OSError:
@@ -567,20 +652,279 @@ def list_recycle_bin() -> dict[str, Any]:
     }
 
 
-def _default_empty_recycle_bin() -> None:
-    rc = shell32.SHEmptyRecycleBinW(
-        None,
-        None,
-        SHERB_NOCONFIRMATION | SHERB_NOPROGRESSUI | SHERB_NOSOUND,
+class _COMGUID(ctypes.Structure):
+    _fields_ = [
+        ("Data1", wintypes.DWORD),
+        ("Data2", wintypes.WORD),
+        ("Data3", wintypes.WORD),
+        ("Data4", ctypes.c_ubyte * 8),
+    ]
+
+
+def _guid_from_str(guid_str: str) -> _COMGUID:
+    g = _COMGUID()
+    hr = ole32.IIDFromString(guid_str, ctypes.byref(g))
+    if hr != 0:
+        raise OSError(f"IIDFromString failed for {guid_str}: 0x{hr & 0xFFFFFFFF:08X}")
+    return g
+
+
+_CLSID_FILE_OPERATION = _guid_from_str("{3AD05575-8857-4850-9277-11B85BDB8E09}")
+_IID_IFILE_OPERATION = _guid_from_str("{947AAB5F-0A5C-4C13-B4D6-4BF7836FC9F8}")
+_IID_ISHELL_ITEM = _guid_from_str("{43826D1E-E718-42EE-BC55-A1E261C37BFE}")
+_IID_IFILE_OP_PROGRESS_SINK = _guid_from_str("{04B0F1A7-9490-44BC-96E1-429623125292}")
+_IID_IUNKNOWN = _guid_from_str("{00000000-0000-0000-C000-000000000046}")
+
+_HRESULT = ctypes.c_long
+_VOIDP = ctypes.c_void_p
+_CB_QI = ctypes.WINFUNCTYPE(_HRESULT, _VOIDP, ctypes.POINTER(_COMGUID), ctypes.POINTER(_VOIDP))
+_CB_ADDREF = ctypes.WINFUNCTYPE(wintypes.ULONG, _VOIDP)
+_CB_RELEASE = ctypes.WINFUNCTYPE(wintypes.ULONG, _VOIDP)
+_CB_VOID = ctypes.WINFUNCTYPE(_HRESULT, _VOIDP)
+_CB_HR = ctypes.WINFUNCTYPE(_HRESULT, _VOIDP, _HRESULT)
+_CB_PRENAME = ctypes.WINFUNCTYPE(_HRESULT, _VOIDP, wintypes.DWORD, _VOIDP, wintypes.LPCWSTR)
+_CB_POSTRENAME = ctypes.WINFUNCTYPE(_HRESULT, _VOIDP, wintypes.DWORD, _VOIDP, wintypes.LPCWSTR, _HRESULT, _VOIDP)
+_CB_PREMOVE = ctypes.WINFUNCTYPE(_HRESULT, _VOIDP, wintypes.DWORD, _VOIDP, _VOIDP, wintypes.LPCWSTR)
+_CB_POSTMOVE = ctypes.WINFUNCTYPE(_HRESULT, _VOIDP, wintypes.DWORD, _VOIDP, _VOIDP, wintypes.LPCWSTR, _HRESULT, _VOIDP)
+_CB_PRECOPY = ctypes.WINFUNCTYPE(_HRESULT, _VOIDP, wintypes.DWORD, _VOIDP, _VOIDP, wintypes.LPCWSTR)
+_CB_POSTCOPY = ctypes.WINFUNCTYPE(_HRESULT, _VOIDP, wintypes.DWORD, _VOIDP, _VOIDP, wintypes.LPCWSTR, _HRESULT, _VOIDP)
+_CB_PREDELETE = ctypes.WINFUNCTYPE(_HRESULT, _VOIDP, wintypes.DWORD, _VOIDP)
+_CB_POSTDELETE = ctypes.WINFUNCTYPE(_HRESULT, _VOIDP, wintypes.DWORD, _VOIDP, _HRESULT, _VOIDP)
+_CB_PRENEW = ctypes.WINFUNCTYPE(_HRESULT, _VOIDP, wintypes.DWORD, _VOIDP, wintypes.LPCWSTR)
+_CB_POSTNEW = ctypes.WINFUNCTYPE(
+    _HRESULT, _VOIDP, wintypes.DWORD, _VOIDP, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD, _HRESULT, _VOIDP
+)
+_CB_PROGRESS = ctypes.WINFUNCTYPE(_HRESULT, _VOIDP, wintypes.UINT, wintypes.UINT)
+
+
+class _SinkVtbl(ctypes.Structure):
+    _fields_ = [
+        ("QueryInterface", _CB_QI),
+        ("AddRef", _CB_ADDREF),
+        ("Release", _CB_RELEASE),
+        ("StartOperations", _CB_VOID),
+        ("FinishOperations", _CB_HR),
+        ("PreRenameItem", _CB_PRENAME),
+        ("PostRenameItem", _CB_POSTRENAME),
+        ("PreMoveItem", _CB_PREMOVE),
+        ("PostMoveItem", _CB_POSTMOVE),
+        ("PreCopyItem", _CB_PRECOPY),
+        ("PostCopyItem", _CB_POSTCOPY),
+        ("PreDeleteItem", _CB_PREDELETE),
+        ("PostDeleteItem", _CB_POSTDELETE),
+        ("PreNewItem", _CB_PRENEW),
+        ("PostNewItem", _CB_POSTNEW),
+        ("UpdateProgress", _CB_PROGRESS),
+        ("ResetTimer", _CB_VOID),
+        ("PauseTimer", _CB_VOID),
+        ("ResumeTimer", _CB_VOID),
+    ]
+
+
+class _SinkObj(ctypes.Structure):
+    _fields_ = [("lpVtbl", ctypes.POINTER(_SinkVtbl))]
+
+
+def _vtable_call(ptr: int, slot: int, restype: Any, *argtypes: Any) -> Any:
+    vtbl_ptr = ctypes.cast(ptr, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p)))[0]
+    fn_addr = vtbl_ptr[slot]
+    return ctypes.WINFUNCTYPE(restype, _VOIDP, *argtypes)(fn_addr)
+
+
+def evaluate_pre_delete_flags(dw_flags: int) -> tuple[int, Optional[str]]:
+    """Return S_OK iff TSF_DELETE_RECYCLE_IF_POSSIBLE is set; otherwise E_ABORT."""
+    if dw_flags & TSF_DELETE_RECYCLE_IF_POSSIBLE:
+        return S_OK, None
+    return E_ABORT, f"PreDeleteItem aborted: TSF_DELETE_RECYCLE_IF_POSSIBLE not set (flags=0x{dw_flags:X})"
+
+
+def check_recycle_bin_enabled_for_path(
+    path: Path, size_bytes: int = 0
+) -> tuple[bool, Optional[str]]:
+    """Verify the target volume is a fixed drive with Recycle Bin enabled and sufficient capacity."""
+    try:
+        resolved = os.path.abspath(str(path))
+    except OSError as exc:
+        return False, f"Cannot resolve drive for {path}: {exc}"
+
+    mount_buf = ctypes.create_unicode_buffer(261)
+    if not kernel32.GetVolumePathNameW(resolved, mount_buf, len(mount_buf)):
+        drive, _ = os.path.splitdrive(resolved)
+        mount_root = (drive + "\\") if drive else ""
+    else:
+        mount_root = mount_buf.value
+
+    if not mount_root:
+        return False, f"Cannot determine volume mount point for {path}"
+
+    if kernel32.GetDriveTypeW(mount_root) != DRIVE_FIXED:
+        return False, f"Recycle Bin unavailable on non-fixed drive ({mount_root})"
+
+    vol_buf = ctypes.create_unicode_buffer(128)
+    if not kernel32.GetVolumeNameForVolumeMountPointW(mount_root, vol_buf, len(vol_buf)):
+        return False, f"Cannot resolve volume GUID for {mount_root}"
+
+    vol_name = vol_buf.value.strip()
+    start = vol_name.find("{")
+    end = vol_name.find("}")
+    if start < 0 or end <= start:
+        return False, f"Invalid volume GUID for {mount_root}"
+    guid_key = vol_name[start : end + 1]
+
+    reg_path = rf"Software\Microsoft\Windows\CurrentVersion\Explorer\BitBucket\Volume\{guid_key}"
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, reg_path) as key:
+            nuke, _ = winreg.QueryValueEx(key, "NukeOnDelete")
+            if int(nuke) != 0:
+                return False, f"Recycle Bin disabled for drive {mount_root} (NukeOnDelete={nuke})"
+            try:
+                max_cap_mb, _ = winreg.QueryValueEx(key, "MaxCapacity")
+                if int(max_cap_mb) > 0 and size_bytes > int(max_cap_mb) * 1024 * 1024:
+                    return False, f"File exceeds Recycle Bin max size ({max_cap_mb} MB) on {mount_root}"
+            except OSError:
+                pass
+    except OSError:
+        return False, f"Recycle Bin settings unavailable for drive {mount_root}"
+
+    return True, None
+
+
+def move_to_recycle_bin_strict(
+    file_path: str,
+    size_bytes: int = 0,
+    bin_policy_fn: Optional[Callable[[Path, int], tuple[bool, Optional[str]]]] = None,
+    force_abort_after_flag_check: bool = False,
+) -> dict[str, Any]:
+    """Move a file strictly to Recycle Bin via COM IFileOperation + PreDeleteItem sink; never permanent delete."""
+    target_path = Path(file_path)
+    policy_checker = bin_policy_fn or check_recycle_bin_enabled_for_path
+    ok_bin, bin_err = policy_checker(target_path, int(size_bytes))
+    if not ok_bin:
+        raise PermissionError(bin_err or "Recycle Bin disabled for drive")
+
+    sink_state: dict[str, Any] = {"called": False, "flags": [], "abort_reason": None}
+
+    def on_qi(this: int, riid_ptr: Any, ppv_ptr: Any) -> int:
+        riid = bytes(riid_ptr.contents)
+        if riid == bytes(_IID_IUNKNOWN) or riid == bytes(_IID_IFILE_OP_PROGRESS_SINK):
+            ppv_ptr[0] = this
+            return S_OK
+        ppv_ptr[0] = 0
+        return E_NOINTERFACE
+
+    def on_pre_delete(_this: int, dw_flags: int, _psi_item: int) -> int:
+        sink_state["called"] = True
+        sink_state["flags"].append(int(dw_flags))
+        hr, reason = evaluate_pre_delete_flags(int(dw_flags))
+        if hr != S_OK:
+            sink_state["abort_reason"] = reason
+            return hr
+        if force_abort_after_flag_check:
+            sink_state["abort_reason"] = "Probe abort after verifying TSF_DELETE_RECYCLE_IF_POSSIBLE"
+            return E_ABORT
+        return S_OK
+
+    vtbl = _SinkVtbl(
+        QueryInterface=_CB_QI(on_qi),
+        AddRef=_CB_ADDREF(lambda _this: 1),
+        Release=_CB_RELEASE(lambda _this: 1),
+        StartOperations=_CB_VOID(lambda _this: S_OK),
+        FinishOperations=_CB_HR(lambda _this, _hr: S_OK),
+        PreRenameItem=_CB_PRENAME(lambda *_a: S_OK),
+        PostRenameItem=_CB_POSTRENAME(lambda *_a: S_OK),
+        PreMoveItem=_CB_PREMOVE(lambda *_a: S_OK),
+        PostMoveItem=_CB_POSTMOVE(lambda *_a: S_OK),
+        PreCopyItem=_CB_PRECOPY(lambda *_a: S_OK),
+        PostCopyItem=_CB_POSTCOPY(lambda *_a: S_OK),
+        PreDeleteItem=_CB_PREDELETE(on_pre_delete),
+        PostDeleteItem=_CB_POSTDELETE(lambda *_a: S_OK),
+        PreNewItem=_CB_PRENEW(lambda *_a: S_OK),
+        PostNewItem=_CB_POSTNEW(lambda *_a: S_OK),
+        UpdateProgress=_CB_PROGRESS(lambda *_a: S_OK),
+        ResetTimer=_CB_VOID(lambda _this: S_OK),
+        PauseTimer=_CB_VOID(lambda _this: S_OK),
+        ResumeTimer=_CB_VOID(lambda _this: S_OK),
     )
-    if rc != 0:
-        raise OSError(f"SHEmptyRecycleBinW returned 0x{rc & 0xFFFFFFFF:08X}")
+    sink_obj = _SinkObj(ctypes.pointer(vtbl))
+
+    shell32.SHCreateItemFromParsingName.argtypes = [
+        wintypes.LPCWSTR,
+        _VOIDP,
+        ctypes.POINTER(_COMGUID),
+        ctypes.POINTER(_VOIDP),
+    ]
+    shell32.SHCreateItemFromParsingName.restype = _HRESULT
+
+    hr_co = ole32.CoInitializeEx(None, COINIT_APARTMENTTHREADED)
+    fileop = ctypes.c_void_p()
+    shell_item = ctypes.c_void_p()
+    try:
+        hr = ole32.CoCreateInstance(
+            ctypes.byref(_CLSID_FILE_OPERATION),
+            None,
+            CLSCTX_INPROC_SERVER | CLSCTX_LOCAL_SERVER,
+            ctypes.byref(_IID_IFILE_OPERATION),
+            ctypes.byref(fileop),
+        )
+        if hr != 0 or not fileop.value:
+            raise OSError(f"CoCreateInstance(FileOperation) failed: 0x{hr & 0xFFFFFFFF:08X}")
+
+        op_flags = (
+            FOF_NOCONFIRMATION
+            | FOF_NOERRORUI
+            | FOF_SILENT
+            | FOF_ALLOWUNDO
+            | FOFX_EARLYFAILURE
+            | FOFX_RECYCLEONDELETE
+            | FOFX_ADDUNDORECORD
+        )
+        hr = _vtable_call(fileop.value, 5, _HRESULT, wintypes.DWORD)(fileop.value, op_flags)
+        if hr != 0:
+            raise OSError(f"IFileOperation.SetOperationFlags failed: 0x{hr & 0xFFFFFFFF:08X}")
+
+        parse_path = os.path.abspath(str(target_path))
+        hr = shell32.SHCreateItemFromParsingName(
+            parse_path,
+            None,
+            ctypes.byref(_IID_ISHELL_ITEM),
+            ctypes.byref(shell_item),
+        )
+        if hr != 0 or not shell_item.value:
+            raise OSError(f"SHCreateItemFromParsingName failed: 0x{hr & 0xFFFFFFFF:08X}")
+
+        hr = _vtable_call(fileop.value, 18, _HRESULT, _VOIDP, _VOIDP)(
+            fileop.value, shell_item.value, ctypes.byref(sink_obj)
+        )
+        if hr != 0:
+            raise OSError(f"IFileOperation.DeleteItem failed: 0x{hr & 0xFFFFFFFF:08X}")
+
+        hr_perf = _vtable_call(fileop.value, 21, _HRESULT)(fileop.value)
+        aborted = wintypes.BOOL(0)
+        _vtable_call(fileop.value, 22, _HRESULT, ctypes.POINTER(wintypes.BOOL))(
+            fileop.value, ctypes.byref(aborted)
+        )
+
+        if sink_state["abort_reason"]:
+            raise PermissionError(sink_state["abort_reason"])
+        if not sink_state["called"]:
+            raise PermissionError("IFileOperation aborted: PreDeleteItem sink was not invoked")
+        if hr_perf != 0 or aborted.value:
+            raise OSError(f"IFileOperation failed/aborted (hr=0x{hr_perf & 0xFFFFFFFF:08X})")
+
+        return sink_state
+    finally:
+        if shell_item.value:
+            _vtable_call(shell_item.value, 2, wintypes.ULONG)(shell_item.value)
+        if fileop.value:
+            _vtable_call(fileop.value, 2, wintypes.ULONG)(fileop.value)
+        if hr_co in (0, 1):
+            ole32.CoUninitialize()
 
 
 def _is_within_approved_roots(
     path: Path, resolved_roots: list[Path]
 ) -> tuple[bool, Optional[str]]:
-    """Verify path and every parent up to an approved root are real paths without reparse points."""
+    """Verify path and EVERY parent folder up to drive root have no junctions/reparse points."""
     if ".." in path.parts:
         return False, "Path traversal ('..') blocked"
     if is_app_protected_path(path):
@@ -601,19 +945,23 @@ def _is_within_approved_roots(
     if matching_root is None:
         return False, "Outside approved folders"
 
-    # Walk parents from file's parent up to matching_root to ensure no intermediate junction/symlink
+    # Walk ALL parent folders from file's parent up to drive root so no ancestor junction is missed
     cur = path.parent
+    reached_root = False
     while True:
         if is_reparse_or_symlink(cur):
             return False, "Parent link or junction detected"
         try:
             if cur.resolve(strict=True) == matching_root:
-                break
+                reached_root = True
         except OSError:
             return False, "Unresolvable parent folder"
         if cur.parent == cur:
-            return False, "Outside approved folders"
+            break
         cur = cur.parent
+
+    if not reached_root:
+        return False, "Outside approved folders"
 
     return True, None
 
@@ -621,11 +969,13 @@ def _is_within_approved_roots(
 def delete_cleaner_items(
     item_ids: list[str],
     scanned_items: list[dict[str, Any]],
-    trash_fn: Optional[Callable[[str], None]] = None,
+    trash_fn: Optional[Callable[[str], Any]] = None,
     log_path: Optional[Path] = None,
     allowed_roots: Optional[Iterable[Path]] = None,
+    bin_policy_fn: Optional[Callable[[Path, int], tuple[bool, Optional[str]]]] = None,
+    now_ts: Optional[float] = None,
 ) -> dict[str, Any]:
-    """Recheck every path right before moving ticked files to Recycle Bin; never falls back to permanent delete."""
+    """Recheck every path right before moving ticked files strictly to Recycle Bin (never permanent)."""
     id_set = set(item_ids or [])
     if not id_set:
         return {
@@ -645,7 +995,7 @@ def delete_cleaner_items(
             "note": "No files were selected.",
         }
 
-    mover = trash_fn or send2trash
+    now = time.time() if now_ts is None else now_ts
     by_id = {item["id"]: item for item in scanned_items}
 
     raw_roots = list(allowed_roots) if allowed_roots is not None else [
@@ -654,10 +1004,18 @@ def delete_cleaner_items(
     resolved_roots: list[Path] = []
     for root in raw_roots:
         try:
-            if not is_reparse_or_symlink(root):
+            if _has_no_reparse_ancestors(root):
                 resolved_roots.append(root.resolve(strict=True))
         except OSError:
             continue
+
+    user_temp_resolved = (
+        Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local")) / "Temp"
+    )
+    try:
+        user_temp_key = os.path.normcase(str(user_temp_resolved.resolve()))
+    except OSError:
+        user_temp_key = os.path.normcase(str(user_temp_resolved))
 
     deleted_ids: list[str] = []
     moved_bytes = 0
@@ -692,6 +1050,7 @@ def delete_cleaner_items(
         path = Path(raw_path)
         size_bytes = int(item.get("size_bytes", 0))
         expected_mtime = item.get("mtime_ts")
+        expected_ctime = item.get("ctime_ts")
 
         if ".." in path.parts:
             record_fail("Path traversal ('..') blocked", raw_path, "FAILED_PATH_TRAVERSAL")
@@ -724,19 +1083,58 @@ def delete_cleaner_items(
             record_fail(within_err or "Outside approved folders", raw_path, "FAILED_OUTSIDE_ROOTS")
             continue
 
-        if int(st.st_size) != size_bytes or (
-            expected_mtime is not None and abs(float(st.st_mtime) - float(expected_mtime)) > 1e-3
+        is_temp_item = str(item.get("category") or "") == "User Temp"
+        if not is_temp_item and "test_sandbox" not in [p.lower() for p in path.parts]:
+            try:
+                if path.resolve(strict=True).is_relative_to(user_temp_resolved.resolve()):
+                    is_temp_item = True
+            except OSError:
+                pass
+        if is_temp_item:
+            age_m = now - float(st.st_mtime)
+            age_c = now - float(st.st_ctime)
+            if age_m < TEMP_MIN_AGE_SECONDS or age_c < TEMP_MIN_AGE_SECONDS:
+                record_skip(
+                    "Temp file newer than 24h (created or modified)",
+                    raw_path,
+                    "SKIPPED_TOO_RECENT",
+                )
+                continue
+
+        if (
+            int(st.st_size) != size_bytes
+            or (expected_mtime is not None and abs(float(st.st_mtime) - float(expected_mtime)) > 1e-3)
+            or (expected_ctime is not None and abs(float(st.st_ctime) - float(expected_ctime)) > 1e-3)
         ):
             record_skip("Changed or replaced after scan", raw_path, "SKIPPED_CHANGED_AFTER_SCAN")
             continue
 
-        if is_file_in_use(path):
-            skipped_in_use += 1
-            record_skip("File in use", raw_path, "SKIPPED_IN_USE")
+        in_use_blocked, in_use_err = _probe_file_in_use(path)
+        if in_use_blocked:
+            if in_use_err == ERROR_SHARING_VIOLATION:
+                skipped_in_use += 1
+                record_skip("File in use", raw_path, "SKIPPED_IN_USE")
+            else:
+                record_skip(
+                    f"In-use check indeterminate (err={in_use_err})",
+                    raw_path,
+                    "SKIPPED_IN_USE_UNKNOWN",
+                )
             continue
 
         try:
-            mover(str(path))
+            if trash_fn is not None:
+                if bin_policy_fn is not None:
+                    ok_bin, bin_err = bin_policy_fn(path, size_bytes)
+                    if not ok_bin:
+                        raise PermissionError(bin_err or "Recycle Bin disabled for drive")
+                trash_fn(str(path))
+            else:
+                move_to_recycle_bin_strict(
+                    str(path),
+                    size_bytes=size_bytes,
+                    bin_policy_fn=bin_policy_fn,
+                )
             deleted_ids.append(item_id)
             moved_bytes += size_bytes
             details.append({"path": raw_path, "status": "moved", "reason": "Moved to Recycle Bin"})
@@ -772,70 +1170,45 @@ def delete_cleaner_items(
     }
 
 
-def empty_recycle_bin(
-    empty_fn: Optional[Callable[[], None]] = None,
-    bin_reader: Optional[Callable[[], dict[str, Any]]] = None,
-    log_path: Optional[Path] = None,
-) -> dict[str, Any]:
-    """Permanently empty the Recycle Bin after explicit user confirmation and log the action."""
-    reader = bin_reader or list_recycle_bin
-    before = reader()
-    count = int(before.get("recycle_bin_count", 0))
-    total_bytes = int(before.get("recycle_bin_size_bytes", 0))
-
-    if count == 0 and not before.get("recycle_bin_items"):
-        append_cleaner_log("EMPTY_BIN_SKIPPED", "Recycle Bin already empty", log_path=log_path)
-        return {
-            "ok": True,
-            "emptied_count": 0,
-            "emptied_bytes": 0,
-            "note": "Recycle Bin is already empty.",
-            **before,
-        }
-
-    runner = empty_fn or _default_empty_recycle_bin
-    try:
-        runner()
-    except OSError as exc:
-        append_cleaner_log("EMPTY_BIN_ERROR", str(exc), log_path=log_path)
-        return {
-            "ok": False,
-            "emptied_count": 0,
-            "emptied_bytes": 0,
-            "error": str(exc),
-            **before,
-        }
-
-    append_cleaner_log(
-        "EMPTY_BIN_PERMANENT",
-        f"emptied={count} items, bytes={total_bytes}",
-        log_path=log_path,
-    )
-    after = reader()
-    return {
-        "ok": True,
-        "emptied_count": count,
-        "emptied_bytes": total_bytes,
-        "log_path": str(get_cleaner_log_path(log_path)),
-        **after,
-    }
-
-
 def scan_cleaner(targets: Optional[list[ScanTarget]] = None) -> dict[str, Any]:
-    """Perform a read-only scan across User Temp, Browser Caches, and Recycle Bin."""
+    """Perform a read-only scan across %LOCALAPPDATA%\\Temp and Browser Caches."""
     resolved_targets = build_default_scan_targets() if targets is None else targets
     file_scan = scan_targets(resolved_targets)
-    bin_info = list_recycle_bin()
     running_browsers = detect_running_browsers()
+    running_installers = detect_running_installers()
 
     return {
         "mode": "Safe Cleaner Ready",
         "deletion_enabled": True,
         "scanned": True,
         "running_browsers": running_browsers,
+        "running_installers": running_installers,
         **file_scan,
-        **bin_info,
     }
+
+
+def _set_file_created_and_modified(path: Path, ts: float) -> None:
+    """Set both Windows NTFS creation time and last-write time on sandbox dummy files."""
+    os.utime(path, (ts, ts))
+    if os.name != "nt":
+        return
+    win_ticks = int((ts + 11644473600.0) * 10_000_000)
+    ft = wintypes.FILETIME(win_ticks & 0xFFFFFFFF, (win_ticks >> 32) & 0xFFFFFFFF)
+    kernel32.CreateFileW.restype = wintypes.HANDLE
+    h = kernel32.CreateFileW(
+        _to_win32_long_path(path),
+        GENERIC_WRITE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        None,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL,
+        None,
+    )
+    if h != INVALID_HANDLE_VALUE:
+        try:
+            kernel32.SetFileTime(h, ctypes.byref(ft), ctypes.byref(ft), ctypes.byref(ft))
+        finally:
+            kernel32.CloseHandle(h)
 
 
 class SandboxCleanerBackend:
@@ -860,14 +1233,14 @@ class SandboxCleanerBackend:
             old_f = self.temp_dir / "dummy_shader_cache.tmp"
             old_f.write_bytes(b"S" * 24_576)
             old_ts = time.time() - 95_000
-            os.utime(old_f, (old_ts, old_ts))
+            _set_file_created_and_modified(old_f, old_ts)
 
             new_f = self.temp_dir / "dummy_recent_build.tmp"
             new_f.write_bytes(b"B" * 8_192)
 
             c1 = self.cache_dir / "f_dummy_001"
             c1.write_bytes(b"C" * 65_536)
-            os.utime(c1, (old_ts, old_ts))
+            _set_file_created_and_modified(c1, old_ts)
 
             c2 = self.cache_dir / "f_dummy_002"
             c2.write_bytes(b"D" * 16_384)
@@ -890,15 +1263,14 @@ class SandboxCleanerBackend:
             ScanTarget("Chrome Cache", self.cache_dir),
         ]
         file_scan = scan_targets(targets)
-        bin_info = self.list_bin()
         return {
             "mode": "Sandbox Test Mode (Dummy folders & mocked bin only)",
             "deletion_enabled": True,
             "sandbox_mode": True,
             "scanned": True,
             "running_browsers": [],
+            "running_installers": [],
             **file_scan,
-            **bin_info,
         }
 
     def move_to_mock_bin(self, file_path: str) -> None:
@@ -940,9 +1312,3 @@ class SandboxCleanerBackend:
                 for r in rows
             ],
         }
-
-    def empty_mock_bin(self) -> None:
-        for child in self.mock_bin_dir.iterdir():
-            if child.is_file():
-                child.unlink()
-        self._save_manifest([])

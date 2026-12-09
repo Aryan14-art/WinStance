@@ -421,7 +421,7 @@
               <span class="card-label" id="cleaner-mode-label">Safe Cleaner Ready</span>
               <span class="selected-summary" id="cleaner-selected-summary">Selected: 0 files (0 B)</span>
             </div>
-            <span class="muted small">Scope: User Temp, Browser Caches &amp; Recycle Bin only · Never Passwords, Cookies, History, Site Storage, Documents, or Downloads</span>
+            <span class="muted small">Scope: %LOCALAPPDATA%\Temp (&gt;24h created &amp; modified) &amp; Browser Caches only · Never Passwords, Cookies, History, Site Storage, Documents, or Downloads</span>
           </div>
 
           <div class="cleaner-controls-split">
@@ -443,16 +443,11 @@
                 </svg>
                 <span id="btn-delete-label">Move to Bin (0)</span>
               </button>
-              <button class="btn-danger-outline btn-with-icon" id="btn-empty-bin" type="button">
-                <svg class="btn-bin-svg" width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-                  <path d="M2.5 4.5h11M6 4.5V3a1 1 0 0 1 1-1h2a1 1 0 0 1 1 1v1.5M4.5 4.5l.6 8.5a1 1 0 0 0 1 .9h3.8a1 1 0 0 0 1-.9l.6-8.5" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/>
-                </svg>
-                <span id="btn-bin-label">View Recycle Bin (0)</span>
-              </button>
             </div>
           </div>
 
           <div id="cleaner-browser-warn" class="browser-warn hidden"></div>
+          <div id="cleaner-installer-warn" class="browser-warn hidden"></div>
           <div id="cleaner-result-banner" class="result-banner hidden"></div>
         </div>
 
@@ -513,30 +508,6 @@
         <div id="folders-modal-list" class="bin-list"></div>
         <div class="modal-foot">
           <button class="btn-ghost" id="btn-ok-folders" type="button">Close</button>
-        </div>
-      </div>
-    </div>
-
-    <!-- Recycle Bin Modal -->
-    <div id="bin-modal" class="modal-backdrop hidden">
-      <div class="card modal-box">
-        <div class="modal-head">
-          <div>
-            <div class="card-label">Recycle Bin Contents</div>
-            <div class="modal-warn" id="bin-modal-warn">Warning: Emptying the Recycle Bin permanently deletes these items.</div>
-            <div class="muted small hidden" id="bin-modal-cap-note" style="margin-top:3px;"></div>
-          </div>
-          <button class="win-btn" id="btn-close-modal" type="button">✕</button>
-        </div>
-        <div id="bin-modal-list" class="bin-list"></div>
-        <div class="modal-foot">
-          <button class="btn-ghost" id="btn-cancel-bin" type="button">Close</button>
-          <button class="btn-danger btn-with-icon" id="btn-confirm-empty-bin" type="button" disabled>
-            <svg class="btn-bin-svg" width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-              <path d="M2.5 4.5h11M6 4.5V3a1 1 0 0 1 1-1h2a1 1 0 0 1 1 1v1.5M4.5 4.5l.6 8.5a1 1 0 0 0 1 .9h3.8a1 1 0 0 0 1-.9l.6-8.5" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/>
-            </svg>
-            <span>Empty Permanently</span>
-          </button>
         </div>
       </div>
     </div>
