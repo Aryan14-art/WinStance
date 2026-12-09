@@ -42,12 +42,6 @@ def build_executable() -> Path:
         "pythonnet",
         "--hidden-import",
         "pynvml",
-        "--hidden-import",
-        "send2trash.win",
-        "--hidden-import",
-        "send2trash.win.modern",
-        "--hidden-import",
-        "send2trash.win.legacy",
         str(ROOT_DIR / "main.py"),
     ]
     subprocess.run(pyinstaller_cmd, cwd=str(ROOT_DIR), check=True)

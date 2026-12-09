@@ -473,6 +473,121 @@ class WindowAndThemeTests(unittest.TestCase):
         self.assertIn("openModal(", js)
         self.assertIn("closeModal(", js)
 
+    def test_different_machine_fallbacks_no_gpu_no_battery_single_drive_no_controller(self) -> None:
+        import ctypes
+        import backend.telemetry as tel_mod
+        from backend.telemetry import TelemetrySampler
+        from backend.usage_tracker import XInputMonitor
+
+        # 1. No NVIDIA GPU (pynvml missing / init fails)
+        with patch.object(tel_mod, "pynvml", None):
+            ts = TelemetrySampler(10)
+            try:
+                gpu = ts._read_gpu()
+                self.assertFalse(gpu["available"])
+                self.assertEqual(gpu["name"], "GPU")
+                self.assertEqual(gpu["pct"], 0)
+                self.assertEqual(gpu["temp"], "Not available")
+                snap = ts.get_snapshot()
+                self.assertFalse(snap["overview"]["gpu_available"])
+            finally:
+                ts.stop()
+
+        ts = TelemetrySampler(10)
+        try:
+            # 2. No battery (psutil returns None, Windows BatteryFlag = 255 / 128)
+            for flag in (128, 255):
+                def _fake_power_status(ptr, flag_val=flag):
+                    ctypes.cast(ptr, ctypes.POINTER(tel_mod.SYSTEM_POWER_STATUS)).contents.BatteryFlag = flag_val
+                    return 1
+
+                with (
+                    patch.object(tel_mod.psutil, "sensors_battery", return_value=None),
+                    patch.object(tel_mod.kernel32, "GetSystemPowerStatus", side_effect=_fake_power_status),
+                ):
+                    bat = ts._read_battery_status()
+                    self.assertIsNone(bat["pct"])
+                    self.assertEqual(bat["state"], "No battery detected")
+
+            # 3. Single drive only (C:\)
+            part = type("Part", (), {"device": "C:\\", "mountpoint": "C:\\", "opts": "rw,fixed", "fstype": "NTFS"})()
+            usage = type("Usage", (), {"total": 256 * 1024**3, "used": 100 * 1024**3, "free": 156 * 1024**3, "percent": 39.1})()
+            with (
+                patch.object(tel_mod.psutil, "disk_partitions", return_value=[part]),
+                patch.object(tel_mod.psutil, "disk_usage", return_value=usage),
+            ):
+                drives = ts._read_storage_drives()
+            self.assertEqual(len(drives), 1)
+            self.assertEqual(drives[0]["letter"], "C:")
+        finally:
+            ts.stop()
+
+        # 4. No XInput controller attached (all slots return None)
+        poller = XInputMonitor(read_slot_fn=lambda _idx: None)
+        self.assertFalse(poller.poll(now_mono=10.0))
+        self.assertEqual(poller.connected_count, 0)
+        self.assertIsNone(poller.last_activity_mono)
+
+    def test_webview2_runtime_check_and_polish_and_no_personal_paths(self) -> None:
+        import subprocess
+        import winreg
+        import backend.win32_helpers as w32
+
+        with patch.object(w32.winreg, "OpenKey", side_effect=OSError("missing")):
+            self.assertFalse(w32.has_webview2_runtime())
+
+        class _FakeKey:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return False
+
+        with (
+            patch.object(w32.winreg, "OpenKey", return_value=_FakeKey()),
+            patch.object(w32.winreg, "QueryValueEx", return_value=("131.0.2903.86", winreg.REG_SZ)),
+        ):
+            self.assertTrue(w32.has_webview2_runtime())
+
+        main_src = Path("main.py").read_text(encoding="utf-8")
+        self.assertIn("has_webview2_runtime()", main_src)
+        self.assertIn("show_fatal_error(", main_src)
+        self.assertIn("if not self._frameless_hooked:", main_src)
+        self.assertIn("self.guard.release()", main_src)
+
+        import tempfile
+        from backend.usage_tracker import UsageTracker
+        with tempfile.TemporaryDirectory() as td_ut:
+            ut = UsageTracker(db_path=Path(td_ut) / "u.db", enable_file_log=False)
+            ut.stop()
+            ut.stop()  # Must be idempotent without closed-DB ProgrammingError
+
+        js = Path("ui/app.js").read_text(encoding="utf-8")
+        css = Path("ui/styles.css").read_text(encoding="utf-8")
+        self.assertIn('ovGpuTitleEl.textContent = "GPU";', js)
+        self.assertIn("No NVIDIA GPU", js)
+        self.assertIn("NVIDIA GPU telemetry not available", js)
+        self.assertIn(".value-na", css)
+
+        tracked = subprocess.check_output(["git", "ls-files"], text=True).splitlines()
+        forbidden = (
+            "C:\\\\" + "Users\\\\" + "Asus",
+            "C:\\" + "Users\\" + "Asus",
+            "ASUS" + " TUF",
+            "Asus" + "Tuf",
+            "aryan" + "jadhav",
+        )
+        hits = []
+        for rel in tracked:
+            p = Path(rel)
+            if p.suffix.lower() in {".ico", ".png"} or not p.is_file():
+                continue
+            txt = p.read_text(encoding="utf-8", errors="ignore")
+            for marker in forbidden:
+                if marker.lower() in txt.lower():
+                    hits.append(f"{rel}: {marker}")
+        self.assertEqual(hits, [])
+
 
 if __name__ == "__main__":
     unittest.main()

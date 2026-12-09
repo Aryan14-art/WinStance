@@ -710,6 +710,15 @@ select:focus-visible,
   color: var(--text-primary);
 }
 
+.kpi-value-lg.value-na,
+.stat-lg.value-na,
+.info-primary-lg.value-na {
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 1.25;
+  color: var(--text-secondary);
+}
+
 .kpi-sub {
   font-size: 11px;
   color: var(--text-secondary);

@@ -1,1 +1,1 @@
-"""Backend package for ASUS TUF Laptop Manager."""
+"""Backend package for Laptop Manager."""

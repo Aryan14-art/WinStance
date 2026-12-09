@@ -615,18 +615,32 @@ function renderOverview(data) {
   setRingGauge("ring-ram", ov.ram_pct);
   document.getElementById("ov-ram-sub").textContent = `${ov.ram_used_gb} / ${ov.ram_total_gb} GB`;
 
-  document.getElementById("ov-gpu-title").textContent = data.device.gpu || "GPU";
-  document.getElementById("ov-gpu-pct").textContent = `${ov.gpu_pct}%`;
-  setRingGauge("ring-gpu", ov.gpu_pct);
-  document.getElementById("ov-gpu-temp").textContent = `Temp: ${ov.gpu_temp}`;
+  const gpuAvailable = ov.gpu_available !== false;
+  const ovGpuTitleEl = document.getElementById("ov-gpu-title");
+  ovGpuTitleEl.textContent = "GPU";
+  ovGpuTitleEl.title = data.device.gpu || "GPU";
+  const ovGpuValEl = document.getElementById("ov-gpu-pct");
+  if (gpuAvailable) {
+    ovGpuValEl.textContent = `${ov.gpu_pct}%`;
+    ovGpuValEl.classList.remove("value-na");
+    setRingGauge("ring-gpu", ov.gpu_pct);
+    document.getElementById("ov-gpu-temp").textContent = `Temp: ${ov.gpu_temp}`;
+  } else {
+    ovGpuValEl.textContent = "Not available";
+    ovGpuValEl.classList.add("value-na");
+    setRingGauge("ring-gpu", 0);
+    document.getElementById("ov-gpu-temp").textContent = "No NVIDIA GPU";
+  }
 
   document.getElementById("ov-disk-sub").textContent = `${ov.disk_type || "Disk"} activity`;
   document.getElementById("ov-disk-pct").textContent = `${ov.disk_pct}%`;
   setRingGauge("ring-disk", ov.disk_pct);
 
-  document.getElementById("ov-battery-pct").textContent =
-    ov.battery_pct !== null && ov.battery_pct !== undefined ? `${ov.battery_pct}%` : "Not available";
-  document.getElementById("ov-battery-state").textContent = ov.battery_state;
+  const hasBat = ov.battery_pct !== null && ov.battery_pct !== undefined;
+  const ovBatEl = document.getElementById("ov-battery-pct");
+  ovBatEl.textContent = hasBat ? `${ov.battery_pct}%` : "Not available";
+  ovBatEl.classList.toggle("value-na", !hasBat);
+  document.getElementById("ov-battery-state").textContent = ov.battery_state || "No battery detected";
   document.getElementById("ov-battery-health").textContent = `Health: ${ov.battery_health}`;
 
   document.getElementById("ov-screen-time").textContent =
@@ -659,14 +673,20 @@ function renderPerformance(data) {
   document.getElementById("perf-ram-val").textContent = `${ov.ram_pct}%`;
   document.getElementById("perf-ram-meta").textContent = `${ov.ram_used_gb} / ${ov.ram_total_gb} GB`;
 
-  document.getElementById("perf-gpu-label").textContent = `GPU · ${perf.gpu_name || data.device.gpu}`;
-  document.getElementById("perf-gpu-val").textContent = `${ov.gpu_pct}%`;
+  const gpuAvailable = ov.gpu_available !== false;
+  const gpuLabelName = perf.gpu_name || data.device.gpu;
+  document.getElementById("perf-gpu-label").textContent =
+    gpuLabelName && gpuLabelName !== "GPU" ? `GPU · ${gpuLabelName}` : "GPU";
+  const perfGpuValEl = document.getElementById("perf-gpu-val");
+  perfGpuValEl.textContent = gpuAvailable ? `${ov.gpu_pct}%` : "Not available";
+  perfGpuValEl.classList.toggle("value-na", !gpuAvailable);
   const clockPart = perf.gpu_clock_mhz !== null && perf.gpu_clock_mhz !== undefined
     ? ` · ${perf.gpu_clock_mhz} MHz`
     : "";
-  document.getElementById("perf-gpu-meta").textContent =
-    `${ov.gpu_vram_gb} / ${ov.gpu_vram_total_gb} GB VRAM${clockPart}`;
-  document.getElementById("perf-gpu-temp").textContent = ov.gpu_temp;
+  document.getElementById("perf-gpu-meta").textContent = gpuAvailable
+    ? `${ov.gpu_vram_gb} / ${ov.gpu_vram_total_gb} GB VRAM${clockPart}`
+    : "NVIDIA GPU telemetry not available";
+  document.getElementById("perf-gpu-temp").textContent = gpuAvailable ? ov.gpu_temp : "Not available";
 
   document.getElementById("perf-disk-val").textContent = `${ov.disk_pct}%`;
   document.getElementById("perf-disk-meta").textContent =

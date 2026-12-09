@@ -565,7 +565,8 @@ class TelemetrySampler:
             self._init_nvml()
         if not self._nvml_ready or self._gpu_handle is None or pynvml is None:
             return {
-                "name": self._gpu_name,
+                "available": False,
+                "name": "GPU",
                 "pct": 0,
                 "vram_used_gb": 0.0,
                 "vram_total_gb": 0.0,
@@ -607,6 +608,7 @@ class TelemetrySampler:
             clock_mhz = None
 
         return {
+            "available": True,
             "name": self._gpu_name,
             "pct": pct,
             "vram_used_gb": vram_used,
@@ -645,7 +647,9 @@ class TelemetrySampler:
         win_status = SYSTEM_POWER_STATUS()
         has_win = bool(kernel32.GetSystemPowerStatus(ctypes.byref(win_status)))
 
-        if ps is None and (not has_win or (win_status.BatteryFlag & 128)):
+        if ps is None and (
+            not has_win or (win_status.BatteryFlag & 128) or win_status.BatteryFlag == 255
+        ):
             return {"pct": None, "state": "No battery detected"}
 
         if ps is not None:
@@ -978,6 +982,7 @@ class TelemetrySampler:
                     "ram_pct": ram_pct,
                     "ram_used_gb": ram_used_gb,
                     "ram_total_gb": ram_total_gb,
+                    "gpu_available": gpu["available"],
                     "gpu_pct": gpu["pct"],
                     "gpu_vram_gb": gpu["vram_used_gb"],
                     "gpu_vram_total_gb": gpu["vram_total_gb"],
@@ -1007,6 +1012,7 @@ class TelemetrySampler:
                     "cpu_clock_label": cpu_clock_label,
                     "cpu_cores": cpu_cores,
                     "ram_type_label": self._ram_type or "System Memory",
+                    "gpu_available": gpu["available"],
                     "gpu_clock_mhz": gpu["clock_mhz"],
                     "gpu_name": gpu["name"],
                     "disk_type": self._disk_type,

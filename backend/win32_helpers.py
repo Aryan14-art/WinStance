@@ -8,6 +8,7 @@ import os
 import threading
 import time
 from typing import Any, Callable, Optional
+import winreg
 
 user32 = ctypes.windll.user32
 kernel32 = ctypes.windll.kernel32
@@ -81,8 +82,14 @@ class MINMAXINFO(ctypes.Structure):
     ]
 
 # Single-instance synchronization
-MUTEX_NAME = "Local\\AsusTufLaptopManagerMutex"
-SHOW_EVENT_NAME = "Local\\AsusTufLaptopManagerShowEvent"
+MUTEX_NAME = "Local\\LaptopManagerMutex"
+SHOW_EVENT_NAME = "Local\\LaptopManagerShowEvent"
+_WEBVIEW2_CLIENT_GUID = "{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
+_WEBVIEW2_REG_PATHS = (
+    (winreg.HKEY_LOCAL_MACHINE, rf"SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{_WEBVIEW2_CLIENT_GUID}"),
+    (winreg.HKEY_LOCAL_MACHINE, rf"SOFTWARE\Microsoft\EdgeUpdate\Clients\{_WEBVIEW2_CLIENT_GUID}"),
+    (winreg.HKEY_CURRENT_USER, rf"Software\Microsoft\EdgeUpdate\Clients\{_WEBVIEW2_CLIENT_GUID}"),
+)
 ERROR_ALREADY_EXISTS = 183
 WAIT_OBJECT_0 = 0x00000000
 
@@ -513,3 +520,25 @@ class SingleInstanceGuard:
         if self._mutex:
             kernel32.CloseHandle(self._mutex)
             self._mutex = None
+
+
+def has_webview2_runtime() -> bool:
+    """Return True if Microsoft Edge WebView2 Runtime appears installed in Windows Registry."""
+    for hive, subkey in _WEBVIEW2_REG_PATHS:
+        try:
+            with winreg.OpenKey(hive, subkey) as key:
+                ver, _ = winreg.QueryValueEx(key, "pv")
+                ver_s = str(ver or "").strip()
+                if ver_s and ver_s != "0.0.0.0":
+                    return True
+        except OSError:
+            continue
+    return False
+
+
+def show_fatal_error(title: str, message: str) -> None:
+    """Display a native Windows error dialog (MB_ICONERROR = 0x10)."""
+    try:
+        user32.MessageBoxW(None, str(message), str(title), 0x00000010)
+    except Exception:
+        pass

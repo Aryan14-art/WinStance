@@ -46,10 +46,10 @@ def get_stage1_dashboard() -> dict[str, Any]:
     return {
         "stage": "Stage 1 · Sample Data",
         "device": {
-            "model": "ASUS TUF Gaming A15",
-            "cpu": "AMD Ryzen 7 7435HS",
-            "gpu": "NVIDIA GeForce RTX 3050 (4 GB)",
-            "ram": "16 GB DDR5",
+            "model": "Windows Laptop",
+            "cpu": "System Processor",
+            "gpu": "GPU",
+            "ram": "16 GB RAM",
             "os": "Windows 11",
         },
         "overview": {
@@ -129,7 +129,7 @@ def get_stage1_dashboard() -> dict[str, Any]:
                 {
                     "id": "sample-1",
                     "category": "User Temp",
-                    "path": r"C:\Users\Asus\AppData\Local\Temp\dx_shader_cache_amd_ryzen_01.tmp",
+                    "path": r"C:\Users\User\AppData\Local\Temp\dx_shader_cache_01.tmp",
                     "size_bytes": 18_450_200,
                     "modified": "2026-12-03 18:14",
                     "older_than_24h": True,
@@ -137,7 +137,7 @@ def get_stage1_dashboard() -> dict[str, Any]:
                 {
                     "id": "sample-2",
                     "category": "Chrome Cache",
-                    "path": r"C:\Users\Asus\AppData\Local\Google\Chrome\User Data\Default\Cache\Cache_Data\f_0004a2",
+                    "path": r"C:\Users\User\AppData\Local\Google\Chrome\User Data\Default\Cache\Cache_Data\f_0004a2",
                     "size_bytes": 6_210_880,
                     "modified": "2026-12-04 09:40",
                     "older_than_24h": True,
@@ -145,7 +145,7 @@ def get_stage1_dashboard() -> dict[str, Any]:
                 {
                     "id": "sample-3",
                     "category": "Edge Cache",
-                    "path": r"C:\Users\Asus\AppData\Local\Microsoft\Edge\User Data\Default\Code Cache\js\9c41b0",
+                    "path": r"C:\Users\User\AppData\Local\Microsoft\Edge\User Data\Default\Code Cache\js\9c41b0",
                     "size_bytes": 2_140_000,
                     "modified": "2026-12-05 14:22",
                     "older_than_24h": False,
@@ -153,7 +153,7 @@ def get_stage1_dashboard() -> dict[str, Any]:
                 {
                     "id": "sample-4",
                     "category": "User Temp",
-                    "path": r"C:\Users\Asus\AppData\Local\Temp\python_pip_wheel_build_cache_9921.tmp",
+                    "path": r"C:\Users\User\AppData\Local\Temp\python_pip_wheel_build_cache_9921.tmp",
                     "size_bytes": 4_820_500,
                     "modified": "2026-12-05 15:05",
                     "older_than_24h": False,
@@ -162,19 +162,19 @@ def get_stage1_dashboard() -> dict[str, Any]:
             "recycle_bin_items": [
                 {
                     "name": "old_installer.exe",
-                    "original_path": r"C:\Users\Asus\Downloads\old_installer.exe",
+                    "original_path": r"C:\Users\User\Downloads\old_installer.exe",
                     "size_bytes": 38_400_000,
                     "deleted_at": "2026-12-02 20:10",
                 },
                 {
                     "name": "notes_draft.txt",
-                    "original_path": r"C:\Users\Asus\Desktop\notes_draft.txt",
+                    "original_path": r"C:\Users\User\Desktop\notes_draft.txt",
                     "size_bytes": 12_400,
                     "deleted_at": "2026-12-04 11:05",
                 },
                 {
                     "name": "capture_01.png",
-                    "original_path": r"C:\Users\Asus\Pictures\capture_01.png",
+                    "original_path": r"C:\Users\User\Pictures\capture_01.png",
                     "size_bytes": 4_250_000,
                     "deleted_at": "2026-12-05 10:15",
                 },

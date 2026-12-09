@@ -1,12 +1,28 @@
+# Virtual environments
 .venv/
+venv/
+env/
+
+# Build & packaging outputs
+build/
+dist/
+installer/output/
+*.spec.bak
+
+# Local runtime data, audits, sandboxes, databases & logs
+audit/
 data/
+test_sandbox/
+logs/
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.log
+
+# Python caches
 __pycache__/
 *.pyc
 *.pyo
 *.pyd
-build/
-dist/
-*.spec
-test_sandbox/
-*.db
-*.log
+.pytest_cache/

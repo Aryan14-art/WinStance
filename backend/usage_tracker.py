@@ -818,6 +818,7 @@ class UsageTracker:
 
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
+        self._stopped: bool = False
         self._thread: Optional[threading.Thread] = None
 
         self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
@@ -1715,6 +1716,9 @@ class UsageTracker:
 
     def stop(self) -> None:
         """Flush buffered usage metrics to SQLite, close span, and release locks cleanly."""
+        if getattr(self, "_stopped", False):
+            return
+        self._stopped = True
         self._stop_event.set()
         if self._thread is not None:
             self._thread.join(timeout=2.5)

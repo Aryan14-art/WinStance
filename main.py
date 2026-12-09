@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 import threading
 import time
@@ -40,7 +41,9 @@ from backend.win32_helpers import (
     get_hwnd_scale,
     get_monitor_work_area_physical,
     get_window_bounds_logical,
+    has_webview2_runtime,
     set_window_bounds_physical,
+    show_fatal_error,
     start_native_drag,
     start_native_resize,
 )
@@ -67,6 +70,7 @@ class AppRuntime:
         self.is_maximized = False
         self._restore_bounds: Optional[tuple[int, int, int, int]] = None
         self._programmatic_move_until = 0.0
+        self._frameless_hooked = False
         self._stop_event = threading.Event()
         self._save_timer: Optional[threading.Timer] = None
         self._save_lock = threading.Lock()
@@ -211,22 +215,30 @@ class AppRuntime:
         self.window.show()
         self.window.restore()
         hwnd = self._ensure_hwnd()
-        apply_windows11_style(hwnd)
+        if not self._frameless_hooked:
+            self.on_shown()
+        else:
+            apply_windows11_style(hwnd)
         focus_hwnd(hwnd)
 
     def quit_app(self) -> None:
         """Persist state, stop background tray/watchers, and close the window."""
+        if self.quitting:
+            return
         cancel_native_drag()
         self.persist_window_bounds()
         self.quitting = True
         self._stop_event.set()
         self.telemetry.stop()
         self.usage_tracker.stop()
+        self.guard.release()
         if self.tray:
             try:
                 self.tray.stop()
             except Exception:
                 pass
+        # Guarantee process exit even if WinForms/WebView2 stalls when hidden to tray
+        threading.Timer(2.5, lambda: os._exit(0)).start()
         if self.window:
             try:
                 self.window.destroy()
@@ -252,6 +264,7 @@ class AppRuntime:
         hwnd = self._ensure_hwnd()
         if not hwnd:
             return
+        self._frameless_hooked = True
         if self.window:
             begin_invoke_ui(
                 self.window.uid,
@@ -318,6 +331,15 @@ def main() -> None:
     if guard.already_running:
         guard.signal_existing()
         guard.release()
+        return
+
+    if not has_webview2_runtime():
+        guard.release()
+        show_fatal_error(
+            APP_TITLE,
+            "Microsoft Edge WebView2 Runtime is required to run Laptop Manager.\n\n"
+            "Please install the Microsoft Edge WebView2 Evergreen Runtime and launch the app again.",
+        )
         return
 
     sync_startup_path_if_enabled()
