@@ -678,8 +678,6 @@ select:focus-visible,
   stroke-linecap: round;
   stroke-dasharray: 169.65;
   stroke-dashoffset: 169.65;
-  filter: drop-shadow(0 0 5px var(--accent-glow));
-  transition: stroke-dashoffset 0.35s ease;
 }
 
 .kpi-body {

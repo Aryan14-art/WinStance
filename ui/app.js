@@ -6,6 +6,8 @@ const CLEANER_PAGE_SIZE = 100;
 let inspectedCleanerId = null;
 let pollInFlight = false;
 let pollTimerId = null;
+let uiPaused = Boolean(window.__initialUiPaused);
+let cleanerRenderedOnce = false;
 const selectedCleanerMap = new Map();
 
 let usageViewMode = "week";
@@ -1101,6 +1103,58 @@ function applyMaximizeUI(maximized) {
   btn.setAttribute("aria-label", maximized ? "Restore" : "Maximise");
 }
 
+function getActiveTabName() {
+  return document.querySelector(".tab-btn.active")?.dataset.tab || "overview";
+}
+
+function renderVisibleTab(data, tabName = getActiveTabName()) {
+  if (!data) return;
+  if (tabName === "overview") {
+    renderOverview(data);
+  } else if (tabName === "performance") {
+    renderPerformance(data);
+  } else if (tabName === "usage") {
+    renderUsage(data);
+  } else if (tabName === "storage") {
+    renderStorage(data);
+  } else if (tabName === "cleaner") {
+    if (!cleanerRenderedOnce) {
+      cleanerRenderedOnce = true;
+      renderCleaner(data);
+    } else {
+      renderBrowserWarning(data.cleaner);
+      renderInstallerWarning(data.cleaner);
+    }
+  }
+}
+
+function stopPollTimer() {
+  if (pollTimerId !== null) {
+    clearInterval(pollTimerId);
+    pollTimerId = null;
+  }
+}
+
+function startPollTimer() {
+  if (uiPaused || document.hidden || pollTimerId !== null) return;
+  pollTimerId = setInterval(refreshLiveSections, 1000);
+}
+
+window.setUiPaused = function setUiPaused(paused) {
+  const next = Boolean(paused);
+  window.__initialUiPaused = next;
+  if (uiPaused === next && ((next && pollTimerId === null) || (!next && pollTimerId !== null))) {
+    return;
+  }
+  uiPaused = next;
+  if (uiPaused) {
+    stopPollTimer();
+  } else if (!document.hidden) {
+    startPollTimer();
+    refreshLiveSections();
+  }
+};
+
 function activateTab(btn) {
   if (!btn) return;
   document.querySelectorAll(".tab-btn").forEach((b) => {
@@ -1110,14 +1164,20 @@ function activateTab(btn) {
   document.querySelectorAll(".tab-panel").forEach((p) => p.classList.remove("active"));
   btn.classList.add("active");
   btn.setAttribute("aria-selected", "true");
-  document.getElementById(`tab-${btn.dataset.tab}`)?.classList.add("active");
+  const tabName = btn.dataset.tab || "overview";
+  document.getElementById(`tab-${tabName}`)?.classList.add("active");
   btn.scrollIntoView({ block: "nearest", inline: "nearest" });
-  if (btn.dataset.tab === "usage") {
+  if (state) {
+    renderVisibleTab(state, tabName);
+  }
+  if (tabName === "usage") {
     if (usageViewMode === "day" && usageSelectedDate) {
       loadDayView(usageSelectedDate);
     } else {
       loadWeekView(usageWeekOffset);
     }
+  } else if (!uiPaused && !document.hidden) {
+    refreshLiveSections();
   }
 }
 
@@ -1260,7 +1320,7 @@ function wireEvents() {
 
   let resizeSyncTimer = null;
   window.addEventListener("resize", () => {
-    if (state?.overview?.top_processes) {
+    if (getActiveTabName() === "overview" && state?.overview?.top_processes) {
       renderTopProcesses(state.overview.top_processes);
     }
     clearTimeout(resizeSyncTimer);
@@ -1495,7 +1555,7 @@ function wireEvents() {
 }
 
 async function refreshLiveSections() {
-  if (!window.pywebview?.api || pollInFlight || document.hidden) return;
+  if (!window.pywebview?.api || pollInFlight || document.hidden || uiPaused) return;
   pollInFlight = true;
   try {
     const fresh = await window.pywebview.api.get_dashboard_state();
@@ -1508,13 +1568,8 @@ async function refreshLiveSections() {
         running_browsers: fresh.cleaner?.running_browsers || prevCleaner.running_browsers,
         running_installers: fresh.cleaner?.running_installers || prevCleaner.running_installers,
       };
-      renderBrowserWarning(state.cleaner);
-      renderInstallerWarning(state.cleaner);
     }
-    renderOverview(state);
-    renderPerformance(state);
-    renderUsage(state);
-    renderStorage(state);
+    renderVisibleTab(state);
   } finally {
     pollInFlight = false;
   }
@@ -1526,16 +1581,19 @@ async function init() {
     state = await window.pywebview.api.get_dashboard_state();
   }
   if (state) {
-    renderOverview(state);
-    renderPerformance(state);
-    renderUsage(state);
-    renderStorage(state);
-    renderCleaner(state);
+    renderVisibleTab(state);
   }
 
-  pollTimerId = setInterval(refreshLiveSections, 1000);
+  if (!uiPaused && !document.hidden) {
+    startPollTimer();
+  }
   document.addEventListener("visibilitychange", () => {
-    if (!document.hidden) refreshLiveSections();
+    if (document.hidden) {
+      stopPollTimer();
+    } else if (!uiPaused) {
+      startPollTimer();
+      refreshLiveSections();
+    }
   });
 }
 

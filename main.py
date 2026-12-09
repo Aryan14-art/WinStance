@@ -71,6 +71,7 @@ class AppRuntime:
         self._restore_bounds: Optional[tuple[int, int, int, int]] = None
         self._programmatic_move_until = 0.0
         self._frameless_hooked = False
+        self._ui_paused = bool(start_minimized)
         self._stop_event = threading.Event()
         self._save_timer: Optional[threading.Timer] = None
         self._save_lock = threading.Lock()
@@ -133,7 +134,34 @@ class AppRuntime:
             self._save_timer.daemon = True
             self._save_timer.start()
 
+    def _push_ui_paused(self, paused: bool) -> None:
+        self._ui_paused = bool(paused)
+        win = self.window
+        if not win or self.quitting:
+            return
+        js_val = "true" if self._ui_paused else "false"
+        js_code = (
+            f"window.__initialUiPaused = {js_val}; "
+            f"if (typeof window.setUiPaused === 'function') window.setUiPaused({js_val});"
+        )
+
+        def _send() -> None:
+            try:
+                if not self.quitting and self.window:
+                    self.window.evaluate_js(js_code)
+            except Exception:
+                pass
+
+        threading.Thread(target=_send, daemon=True).start()
+
+    def on_minimized(self) -> None:
+        self._push_ui_paused(True)
+
+    def on_restored(self) -> None:
+        self._push_ui_paused(False)
+
     def minimize_window(self) -> None:
+        self._push_ui_paused(True)
         if self.window:
             self.window.minimize()
 
@@ -206,6 +234,7 @@ class AppRuntime:
 
     def hide_to_tray(self) -> None:
         self.persist_window_bounds()
+        self._push_ui_paused(True)
         if self.window:
             self.window.hide()
 
@@ -220,6 +249,7 @@ class AppRuntime:
         else:
             apply_windows11_style(hwnd)
         focus_hwnd(hwnd)
+        self._push_ui_paused(False)
 
     def quit_app(self) -> None:
         """Persist state, stop background tray/watchers, and close the window."""
@@ -298,8 +328,11 @@ class AppRuntime:
 
     def on_webview_ready(self) -> None:
         """Start tray icon and single-instance wakeup listener once pywebview is ready."""
-        if not self.start_minimized:
+        if self.start_minimized:
+            self._push_ui_paused(True)
+        else:
             self.on_shown()
+            self._push_ui_paused(False)
 
         tray_thread = threading.Thread(target=self._start_tray, daemon=True, name="TrayThread")
         tray_thread.start()
@@ -405,6 +438,9 @@ def main() -> None:
     runtime.window = window
     window.events.closing += runtime.on_closing
     window.events.shown += runtime.on_shown
+    window.events.minimized += runtime.on_minimized
+    window.events.restored += runtime.on_restored
+    window.events.maximized += runtime.on_restored
 
     try:
         webview_storage = get_data_dir() / "webview2"

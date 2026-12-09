@@ -588,6 +588,79 @@ class WindowAndThemeTests(unittest.TestCase):
                     hits.append(f"{rel}: {marker}")
         self.assertEqual(hits, [])
 
+    def test_idle_cpu_ui_only_pause_and_visible_tab_rendering(self) -> None:
+        import time
+        import main as main_mod
+        from backend.telemetry import TelemetrySampler
+
+        css = Path("ui/styles.css").read_text(encoding="utf-8")
+        js = Path("ui/app.js").read_text(encoding="utf-8")
+        main_src = Path("main.py").read_text(encoding="utf-8")
+
+        # 1. Ring arc SVG drop-shadow filter and continuous transition removed
+        ring_block = css.split(".ring-arc {", 1)[1].split("}", 1)[0]
+        self.assertNotIn("drop-shadow", ring_block)
+        self.assertNotIn("transition:", ring_block)
+
+        # 2. Only the visible tab is rendered on init/refresh; UI polling stops completely when paused
+        self.assertIn("function renderVisibleTab(", js)
+        self.assertIn("window.setUiPaused = function setUiPaused(", js)
+        self.assertIn("stopPollTimer();", js)
+        self.assertIn("startPollTimer();", js)
+        self.assertIn("renderVisibleTab(state);", js)
+        self.assertNotIn("renderOverview(state);\n    renderPerformance(state);", js)
+
+        # 3. Runtime pauses UI on minimize/hide and resumes on restore/show without touching telemetry/tracker
+        self.assertIn("window.events.minimized += runtime.on_minimized", main_src)
+        self.assertIn("window.events.restored += runtime.on_restored", main_src)
+
+        eval_calls: list[str] = []
+
+        class _FakeWin:
+            uid = "fake"
+            def hide(self): pass
+            def show(self): pass
+            def restore(self): pass
+            def minimize(self): pass
+            def evaluate_js(self, code: str):
+                eval_calls.append(code)
+
+        class _FakeGuard:
+            def release(self): pass
+
+        class _FakeTracker:
+            def stop(self): pass
+
+        ts = TelemetrySampler(10)
+        try:
+            snap_before = ts.get_snapshot()
+            rt = main_mod.AppRuntime(
+                start_minimized=False,
+                guard=_FakeGuard(),
+                telemetry=ts,
+                usage_tracker=_FakeTracker(),
+            )
+            rt.window = _FakeWin()
+            rt.on_minimized()
+            self.assertTrue(rt._ui_paused)
+            rt.on_restored()
+            self.assertFalse(rt._ui_paused)
+            rt.hide_to_tray()
+            self.assertTrue(rt._ui_paused)
+            with patch.object(main_mod, "apply_windows11_style"), patch.object(main_mod, "focus_hwnd"):
+                rt._frameless_hooked = True
+                rt.show_window()
+            self.assertFalse(rt._ui_paused)
+
+            time.sleep(0.2)
+            self.assertTrue(any("setUiPaused(true)" in c for c in eval_calls))
+            self.assertTrue(any("setUiPaused(false)" in c for c in eval_calls))
+            snap_after = ts.get_snapshot()
+            self.assertEqual(snap_before["device"], snap_after["device"])
+            self.assertIn("cpu_pct", snap_after["overview"])
+        finally:
+            ts.stop()
+
 
 if __name__ == "__main__":
     unittest.main()
