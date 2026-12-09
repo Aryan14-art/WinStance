@@ -515,6 +515,234 @@ class CleanerAuditTests(unittest.TestCase):
         self.assertTrue(seen_paths[0].startswith("\\\\?\\"))
         self.assertTrue(old_f.exists())
 
+    def test_select_all_in_view_scoping_excludes_protected_and_links(self) -> None:
+        from unittest.mock import MagicMock
+
+        now = time.time()
+        old_ts = now - 95_000
+
+        # Seed 120 old Chrome Cache files (>1 page) + 3 recent protected Temp files + 2 old Temp files + 1 shortcut
+        for i in range(120):
+            p = self.sandbox.cache_dir / f"cache_{i:03d}.bin"
+            p.write_bytes(b"C" * 512)
+            _set_file_created_and_modified(p, old_ts)
+        for i in range(3):
+            p = self.sandbox.temp_dir / f"recent_{i}.tmp"
+            p.write_bytes(b"R" * 128)
+        for i in range(2):
+            p = self.sandbox.temp_dir / f"old_{i}.tmp"
+            p.write_bytes(b"O" * 256)
+            _set_file_created_and_modified(p, old_ts)
+        (self.sandbox.temp_dir / "ignored_link.lnk").write_bytes(b"LNK")
+
+        api = LaptopManagerAPI(
+            telemetry=MagicMock(),
+            usage_tracker=MagicMock(),
+            on_minimize=lambda: None,
+            on_hide_to_tray=lambda: None,
+            sandbox_cleaner=self.sandbox,
+        )
+        scan_view = api.scan_cleaner(page_size=100)
+        # Verify exact accounting: Eligible + Protected/too recent == Found
+        self.assertEqual(
+            scan_view["eligible_total"] + scan_view["protected_recent_total"],
+            scan_view["total_files"],
+        )
+        self.assertEqual(scan_view["protected_recent_total"], 4)  # 3 added + 1 seeded dummy_recent_build.tmp
+        self.assertGreaterEqual(scan_view["eligible_matching_count"], 124)
+
+        # Select all in 'All' view spans both pages and excludes recent Temp + .lnk
+        sel_all = api.select_cleaner_view(category="All", older_than_24h=False)
+        selected_ids = {it["id"] for it in sel_all["items"]}
+        self.assertEqual(sel_all["count"], scan_view["eligible_matching_count"])
+        for it in api._last_cleaner_full["items"]:
+            if it["temp_protected_recent"]:
+                self.assertNotIn(it["id"], selected_ids)
+
+        # Filter to 'User Temp' + 'Older than 24h' selects ONLY the old Temp files (2 added + 1 seeded)
+        sel_temp_old = api.select_cleaner_view(category="User Temp", older_than_24h=True)
+        self.assertEqual(sel_temp_old["count"], 3)
+
+    def test_bin_capacity_refusal_and_batched_cancel_and_systemic_stop(self) -> None:
+        import threading
+        from backend.cleaner import check_recycle_bin_batch_capacity, delete_cleaner_items_batched
+
+        now = time.time()
+        old_ts = now - 95_000
+        created: list[Path] = []
+        for i in range(600):
+            p = self.sandbox.cache_dir / f"batch_{i:03d}.bin"
+            p.write_bytes(b"X" * 1024)
+            _set_file_created_and_modified(p, old_ts)
+            created.append(p)
+
+        scan = scan_targets([ScanTarget("Chrome Cache", self.sandbox.cache_dir)], now_ts=now)
+        ids = [i["id"] for i in scan["items"] if Path(i["path"]).name.startswith("batch_")]
+        self.assertEqual(len(ids), 600)
+
+        # 1. Recycle Bin capacity refusal stops BEFORE moving any file
+        tiny_bin_info = lambda _p: {
+            "mount_root": "C:\\",
+            "enabled": True,
+            "max_capacity_bytes": 500_000,
+            "used_bytes": 200_000,
+            "free_capacity_bytes": 300_000,
+            "error": None,
+        }
+        refused = delete_cleaner_items_batched(
+            item_ids=ids,
+            scanned_items=scan["items"],
+            trash_fn=self.sandbox.move_to_mock_bin,
+            log_path=self.sandbox.log_path,
+            allowed_roots=[self.sandbox.cache_dir],
+            bin_info_fn=tiny_bin_info,
+            now_ts=now,
+        )
+        self.assertFalse(refused["ok"])
+        self.assertTrue(refused["blocked_by_capacity"])
+        self.assertEqual(refused["moved_count"], 0)
+        self.assertTrue(all(p.exists() for p in created))
+
+        # 2. Systemic failure (bin disabled) stops immediately without permanent deletion
+        with (
+            patch("os.unlink", side_effect=AssertionError("os.unlink forbidden")),
+            patch("os.remove", side_effect=AssertionError("os.remove forbidden")),
+        ):
+            sys_res = delete_cleaner_items_batched(
+                item_ids=ids,
+                scanned_items=scan["items"],
+                trash_fn=self.sandbox.move_to_mock_bin,
+                log_path=self.sandbox.log_path,
+                allowed_roots=[self.sandbox.cache_dir],
+                bin_policy_fn=lambda _p, _s: (False, "Recycle Bin disabled for drive C:\\ (NukeOnDelete=1)"),
+                bin_info_fn=lambda _p: {"mount_root": "C:\\", "enabled": True, "max_capacity_bytes": 10**9, "used_bytes": 0, "free_capacity_bytes": 10**9},
+                now_ts=now,
+            )
+        self.assertTrue(sys_res["systemic_stopped"])
+        self.assertEqual(sys_res["moved_count"], 0)
+        self.assertEqual(sys_res["failed_count"] + sys_res["cancelled_remaining"], 600)
+
+        # 3. Cancel mid-way after batch #1 (batch_size=250) stops cleanly and logs batch
+        cancel_ev = threading.Event()
+        prog_seen: list[dict] = []
+
+        def on_prog(p: dict) -> None:
+            prog_seen.append(p)
+            if p["processed"] >= 250:
+                cancel_ev.set()
+
+        big_bin = lambda _p: {"mount_root": "C:\\", "enabled": True, "max_capacity_bytes": 10**9, "used_bytes": 0, "free_capacity_bytes": 10**9}
+        canc_res = delete_cleaner_items_batched(
+            item_ids=ids,
+            scanned_items=scan["items"],
+            batch_size=250,
+            trash_fn=self.sandbox.move_to_mock_bin,
+            log_path=self.sandbox.log_path,
+            allowed_roots=[self.sandbox.cache_dir],
+            bin_info_fn=big_bin,
+            cancel_event=cancel_ev,
+            progress_cb=on_prog,
+            now_ts=now,
+        )
+        self.assertTrue(canc_res["cancelled"])
+        self.assertEqual(canc_res["moved_count"], 250)
+        self.assertEqual(canc_res["cancelled_remaining"], 350)
+        self.assertEqual(canc_res["moved_count"] + canc_res["skipped_count"] + canc_res["failed_count"] + canc_res["cancelled_remaining"], 600)
+        self.assertIn("BATCH_MOVE_TO_BIN", self.sandbox.log_path.read_text(encoding="utf-8"))
+
+    def test_large_scale_27000_mock_files_time_and_memory(self) -> None:
+        import tracemalloc
+        from unittest.mock import MagicMock
+        from backend.cleaner import CLEANER_BATCH_SIZE, delete_cleaner_items_batched, paginate_items
+
+        now = time.time()
+        old_ts = now - 100_000
+        tracemalloc.start()
+        t0 = time.perf_counter()
+
+        items = []
+        for i in range(27_000):
+            is_temp_recent = i < 2_000
+            cat = "User Temp" if i < 6_000 else ("Chrome Cache" if i < 18_000 else "Brave Cache")
+            items.append(
+                {
+                    "id": f"id_{i:05d}",
+                    "category": cat,
+                    "path": str(self.sandbox.cache_dir / f"mock_{i:05d}.bin"),
+                    "size_bytes": 4096,
+                    "modified": "2026-12-01 10:00",
+                    "mtime_ts": now - 60 if is_temp_recent else old_ts,
+                    "ctime_ts": now - 60 if is_temp_recent else old_ts,
+                    "older_than_24h": not is_temp_recent,
+                    "temp_protected_recent": is_temp_recent,
+                }
+            )
+
+        api = LaptopManagerAPI(
+            telemetry=MagicMock(),
+            usage_tracker=MagicMock(),
+            on_minimize=lambda: None,
+            on_hide_to_tray=lambda: None,
+            sandbox_cleaner=self.sandbox,
+        )
+        api._last_cleaner_full = {
+            "mode": "Sandbox Test Mode",
+            "running_browsers": [],
+            "running_installers": [],
+            "items": items,
+            "total_files": 27_000,
+            "eligible_total": 25_000,
+            "protected_recent_total": 2_000,
+            "total_bytes": 27_000 * 4096,
+            "category_totals": [{"category": "All", "count": 27_000, "bytes": 27_000 * 4096}],
+            "scanned_folders": [],
+            "skipped_reparse": 0,
+            "skipped_inaccessible": 0,
+        }
+
+        page1 = api.get_cleaner_page(page=1, page_size=100, category="All", older_than_24h=False)
+        sel = api.select_cleaner_view(category="All", older_than_24h=False)
+        self.assertEqual(page1["eligible_matching_count"], 25_000)
+        self.assertEqual(sel["count"], 25_000)
+
+        # Simulate batched move across all 25,000 eligible mock files (batches of 250)
+        moved_calls = 0
+
+        def fast_move(_p: str) -> None:
+            nonlocal moved_calls
+            moved_calls += 1
+
+        fake_st = os.stat_result((0o100666, 1, 1, 1, 0, 0, 4096, old_ts, old_ts, old_ts))
+        with (
+            patch("backend.cleaner._has_no_reparse_ancestors", return_value=True),
+            patch("backend.cleaner.os.lstat", return_value=fake_st),
+            patch("backend.cleaner._is_within_approved_roots", return_value=(True, None)),
+            patch("backend.cleaner._probe_file_in_use", return_value=(False, None)),
+        ):
+            res = delete_cleaner_items_batched(
+                item_ids=[x["id"] for x in sel["items"]],
+                scanned_items=items,
+                batch_size=CLEANER_BATCH_SIZE,
+                trash_fn=fast_move,
+                log_path=self.sandbox.log_path,
+                allowed_roots=[self.sandbox.cache_dir, self.sandbox.temp_dir],
+                bin_info_fn=lambda _p: {"mount_root": "C:\\", "enabled": True, "max_capacity_bytes": 10**10, "used_bytes": 0, "free_capacity_bytes": 10**10},
+                now_ts=now,
+            )
+        elapsed = time.perf_counter() - t0
+        cur_mem, peak_mem = tracemalloc.get_traced_memory()
+        tracemalloc.stop()
+
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["moved_count"], 25_000)
+        self.assertEqual(res["total_batches"], 100)
+        self.assertEqual(moved_calls, 25_000)
+        print(
+            f"BENCH_27K: total_items=27000 eligible=25000 batches=100 "
+            f"elapsed_s={elapsed:.3f} peak_mem_mb={peak_mem / (1024*1024):.2f}",
+            flush=True,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

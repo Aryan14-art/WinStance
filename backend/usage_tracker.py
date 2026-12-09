@@ -55,6 +55,18 @@ KNOWN_APP_NAMES: dict[str, str] = {
     "searchhost.exe": "Windows Search",
 }
 
+UNATTRIBUTED_EXE = "Unattributed"
+UNATTRIBUTED_DISPLAY = "Unattributed"
+UNATTRIBUTED_NOTE = "Time recorded while no app could be identified"
+PROTECTED_APP_DISPLAY = "Protected app (name unavailable)"
+
+# Exact timestamps of the three hidden-desktop tracker spans verified in usage.db
+HIDDEN_DESKTOP_UNKNOWN_SPANS: tuple[tuple[int, int], ...] = (
+    (1796740387, 1796746637),
+    (1796758433, 1796758594),
+    (1796760675, 1796761446),
+)
+
 SMTC_ALIASES: dict[str, tuple[str, ...]] = {
     "chrome.exe": ("chrome", "chrome.exe", "google.chrome"),
     "brave.exe": ("brave", "brave.exe", "bravesoftware.brave"),
@@ -418,8 +430,10 @@ def _read_exe_display_name(exe_path: str, exe_name: str) -> str:
     known = KNOWN_APP_NAMES.get(exe_name.lower())
     if known:
         return known
+    if exe_name == UNATTRIBUTED_EXE:
+        return UNATTRIBUTED_DISPLAY
     if exe_name == "Unknown":
-        return "Unknown"
+        return PROTECTED_APP_DISPLAY
 
     fallback = Path(exe_name).stem.replace("_", " ").strip() or exe_name
     if not exe_path:
@@ -985,6 +999,9 @@ class UsageTracker:
                 "UPDATE tracker_spans SET end_reason = 'crash_recovered' WHERE end_reason = 'running'"
             )
 
+            # One-time idempotent migration: rename hidden-desktop Unknown sessions to reserved 'Unattributed'
+            migrate_hidden_desktop_unattributed(self._conn)
+
     def _open_span_locked(self, now_wall: float) -> None:
         ts = int(now_wall)
         with self._conn:
@@ -1016,8 +1033,10 @@ class UsageTracker:
         own_pid: Optional[int] = None,
     ) -> tuple[str, str]:
         """Resolve (storage_exe_name, display_name), distinguishing only this app's own PID."""
+        if exe_name == UNATTRIBUTED_EXE:
+            return UNATTRIBUTED_EXE, UNATTRIBUTED_DISPLAY
         if exe_name == "Unknown":
-            return "Unknown", "Unknown"
+            return "Unknown", PROTECTED_APP_DISPLAY
         current_pid = os.getpid() if own_pid is None else own_pid
         if pid == current_pid:
             return "LaptopManager.exe", "Laptop Manager"
@@ -1051,7 +1070,7 @@ class UsageTracker:
         pid = wintypes.DWORD()
         user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
         if not pid.value:
-            return "Unknown", "Unknown", minimized
+            return "Unknown", PROTECTED_APP_DISPLAY, minimized
 
         target_pid = pid.value
         exe_name: Optional[str] = None
@@ -1064,7 +1083,7 @@ class UsageTracker:
             if exe_name:
                 ex, disp = self.resolve_app_identity(target_pid, exe_name, "")
                 return ex, disp, minimized
-            return "Unknown", "Unknown", minimized
+            return "Unknown", PROTECTED_APP_DISPLAY, minimized
         except (psutil.NoSuchProcess, psutil.ZombieProcess):
             return None, None, minimized
 
@@ -1085,7 +1104,7 @@ class UsageTracker:
                     continue
                 except (psutil.NoSuchProcess, psutil.ZombieProcess):
                     continue
-            return "Unknown", "Unknown", minimized
+            return "Unknown", PROTECTED_APP_DISPLAY, minimized
 
         exe_path = ""
         try:
@@ -1099,7 +1118,7 @@ class UsageTracker:
         if not exe_name:
             exe_name = self._lookup_process_exe_by_pid(target_pid)
         if not exe_name:
-            return "Unknown", "Unknown", minimized
+            return "Unknown", PROTECTED_APP_DISPLAY, minimized
 
         ex, disp = self.resolve_app_identity(target_pid, exe_name, exe_path)
         return ex, disp, minimized
@@ -1540,7 +1559,7 @@ class UsageTracker:
             else:
                 counted_type = "active"
                 ex = fg_exe or "Unknown"
-                disp = fg_display or ("Unknown" if ex == "Unknown" else ex)
+                disp = fg_display or (PROTECTED_APP_DISPLAY if ex == "Unknown" else ex)
                 self._emit_counted_seconds(now_mono, now_wall, dt_mono, ex, disp, "active")
 
             if (now_mono - self._last_flush_mono) >= FLUSH_INTERVAL_SECONDS:
@@ -1892,11 +1911,14 @@ class UsageTracker:
             (d_str,),
         ).fetchall():
             norm_exe = "LaptopManager.exe" if exe_name.lower() == "main.py" else exe_name
-            resolved = (
-                "Laptop Manager"
-                if norm_exe == "LaptopManager.exe"
-                else KNOWN_APP_NAMES.get(norm_exe.lower(), display_name)
-            )
+            if norm_exe == UNATTRIBUTED_EXE:
+                resolved = UNATTRIBUTED_DISPLAY
+            elif norm_exe == "Unknown":
+                resolved = PROTECTED_APP_DISPLAY
+            elif norm_exe == "LaptopManager.exe":
+                resolved = "Laptop Manager"
+            else:
+                resolved = KNOWN_APP_NAMES.get(norm_exe.lower(), display_name)
             if norm_exe in app_map:
                 app_map[norm_exe]["seconds"] += float(secs)
             else:
@@ -1923,6 +1945,8 @@ class UsageTracker:
                 "seconds": int(round(item["seconds"])),
                 "minutes": round(item["seconds"] / 60.0, 1),
                 "video_seconds": video_by_exe.get(item["exe"], 0) if video_recorded else None,
+                "is_unattributed": item["exe"] == UNATTRIBUTED_EXE,
+                "note": UNATTRIBUTED_NOTE if item["exe"] == UNATTRIBUTED_EXE else "",
             }
             for item in app_map.values()
             if item["seconds"] >= 1.0
@@ -2128,11 +2152,14 @@ class UsageTracker:
             (w_start_s, min(w_end_s, today_str)),
         ).fetchall():
             norm_exe = "LaptopManager.exe" if exe_name.lower() == "main.py" else exe_name
-            resolved = (
-                "Laptop Manager"
-                if norm_exe == "LaptopManager.exe"
-                else KNOWN_APP_NAMES.get(norm_exe.lower(), display_name)
-            )
+            if norm_exe == UNATTRIBUTED_EXE:
+                resolved = UNATTRIBUTED_DISPLAY
+            elif norm_exe == "Unknown":
+                resolved = PROTECTED_APP_DISPLAY
+            elif norm_exe == "LaptopManager.exe":
+                resolved = "Laptop Manager"
+            else:
+                resolved = KNOWN_APP_NAMES.get(norm_exe.lower(), display_name)
             if norm_exe in app_agg:
                 app_agg[norm_exe]["seconds"] += float(secs)
             else:
@@ -2147,6 +2174,8 @@ class UsageTracker:
                 "seconds": int(round(a["seconds"])),
                 "minutes": round(a["seconds"] / 60.0, 1),
                 "share_pct": round((int(round(a["seconds"])) / app_sum) * 100.0, 1) if app_sum > 0 else 0.0,
+                "is_unattributed": a["exe"] == UNATTRIBUTED_EXE,
+                "note": UNATTRIBUTED_NOTE if a["exe"] == UNATTRIBUTED_EXE else "",
             }
             for a in apps_sorted
             if a["seconds"] >= 1.0
@@ -2329,13 +2358,17 @@ class UsageTracker:
 
         history: list[dict[str, Any]] = []
         resolved_display = (
-            "Laptop Manager"
+            UNATTRIBUTED_DISPLAY
+            if target == UNATTRIBUTED_EXE
+            else PROTECTED_APP_DISPLAY
+            if target == "Unknown"
+            else "Laptop Manager"
             if target == "LaptopManager.exe"
             else KNOWN_APP_NAMES.get(target.lower(), target)
         )
         for d_s in sorted(by_date_app.keys(), reverse=True):
             disp, secs = by_date_app[d_s]
-            if target != "LaptopManager.exe" and disp:
+            if target not in ("LaptopManager.exe", UNATTRIBUTED_EXE, "Unknown") and disp:
                 resolved_display = KNOWN_APP_NAMES.get(target.lower(), disp)
             cls = self._classify_day_state(
                 d_str=d_s,
@@ -2444,3 +2477,78 @@ class UsageTracker:
             "recorded_dates": recorded_dates,
             "today_date": today_str,
         }
+
+
+def migrate_hidden_desktop_unattributed(
+    conn: sqlite3.Connection,
+    hidden_spans: tuple[tuple[int, int], ...] = HIDDEN_DESKTOP_UNKNOWN_SPANS,
+) -> dict[str, Any]:
+    """One-time idempotent migration renaming only hidden-desktop Unknown sessions to 'Unattributed'.
+
+    Leaves real-desktop Unknown rows untouched and preserves all daily, app, and session totals.
+    """
+    existing = conn.execute(
+        "SELECT value FROM schema_meta WHERE key = 'hidden_desktop_unattributed_v1'"
+    ).fetchone()
+    if existing and str(existing[0]) == "1":
+        return {"migrated": False, "moved_by_date": {}}
+
+    clauses = " OR ".join("(start_ts >= ? AND end_ts <= ?)" for _ in hidden_spans)
+    params: list[int] = []
+    for s_ts, e_ts in hidden_spans:
+        params.extend((int(s_ts), int(e_ts)))
+
+    rows = conn.execute(
+        f"""
+        SELECT id, date, duration_sec
+        FROM usage_sessions
+        WHERE exe_name = 'Unknown' AND ({clauses})
+        """,
+        params,
+    ).fetchall()
+
+    moved_by_date: dict[str, int] = {}
+    session_ids: list[int] = []
+    for sid, d_str, dur in rows:
+        session_ids.append(int(sid))
+        moved_by_date[d_str] = moved_by_date.get(d_str, 0) + int(dur)
+
+    with conn:
+        if session_ids:
+            q_marks = ",".join("?" for _ in session_ids)
+            conn.execute(
+                f"UPDATE usage_sessions SET exe_name = ?, display_name = ? WHERE id IN ({q_marks})",
+                [UNATTRIBUTED_EXE, UNATTRIBUTED_DISPLAY, *session_ids],
+            )
+            for d_str, moved_sec in moved_by_date.items():
+                cur_row = conn.execute(
+                    "SELECT seconds FROM app_usage WHERE date = ? AND exe_name = 'Unknown'",
+                    (d_str,),
+                ).fetchone()
+                if cur_row is not None:
+                    rem = float(cur_row[0]) - float(moved_sec)
+                    if rem < 0.5:
+                        conn.execute(
+                            "DELETE FROM app_usage WHERE date = ? AND exe_name = 'Unknown'",
+                            (d_str,),
+                        )
+                    else:
+                        conn.execute(
+                            "UPDATE app_usage SET seconds = ? WHERE date = ? AND exe_name = 'Unknown'",
+                            (rem, d_str),
+                        )
+                conn.execute(
+                    """
+                    INSERT INTO app_usage (date, exe_name, display_name, seconds)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT(date, exe_name) DO UPDATE SET
+                        display_name = excluded.display_name,
+                        seconds = seconds + excluded.seconds
+                    """,
+                    (d_str, UNATTRIBUTED_EXE, UNATTRIBUTED_DISPLAY, float(moved_sec)),
+                )
+        conn.execute(
+            "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('hidden_desktop_unattributed_v1', '1')"
+        )
+
+    return {"migrated": bool(session_ids), "moved_by_date": moved_by_date, "session_count": len(session_ids)}

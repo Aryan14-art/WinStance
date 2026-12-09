@@ -411,7 +411,7 @@ class UsageTrackerTests(unittest.TestCase):
         ):
             self.assertEqual(
                 self.tracker._get_foreground_app_info(),
-                ("Unknown", "Unknown", False),
+                ("Unknown", "Protected app (name unavailable)", False),
             )
 
     def test_legacy_migration_preserves_at_least_dec8_diff_and_marks_partial(self) -> None:
@@ -1002,6 +1002,90 @@ class UsageTrackerTests(unittest.TestCase):
             self.assertNotIn("delta_avg_seconds", w_cur["comparison"])
         finally:
             tr.stop()
+
+    def test_unattributed_migration_idempotent_and_protected_app_ui(self) -> None:
+        from backend.usage_tracker import (
+            HIDDEN_DESKTOP_UNKNOWN_SPANS,
+            PROTECTED_APP_DISPLAY,
+            UNATTRIBUTED_EXE,
+            UNATTRIBUTED_NOTE,
+            migrate_hidden_desktop_unattributed,
+        )
+
+        self.tracker.stop()
+        mig_db = Path(self._tmpdir.name) / "unattributed_test.db"
+        con = sqlite3.connect(str(mig_db))
+        with con:
+            con.execute(
+                "CREATE TABLE daily_usage (date TEXT PRIMARY KEY, active_seconds REAL, uptime_seconds REAL, quality TEXT NOT NULL DEFAULT '', hourly_partial INTEGER NOT NULL DEFAULT 0)"
+            )
+            con.execute(
+                "CREATE TABLE app_usage (date TEXT, exe_name TEXT, display_name TEXT, seconds REAL, PRIMARY KEY (date, exe_name))"
+            )
+            con.execute(
+                "CREATE TABLE usage_sessions (id INTEGER PRIMARY KEY AUTOINCREMENT, date TEXT NOT NULL, hour INTEGER NOT NULL, exe_name TEXT NOT NULL, display_name TEXT NOT NULL, session_type TEXT NOT NULL DEFAULT 'active', start_ts INTEGER NOT NULL, end_ts INTEGER NOT NULL, duration_sec INTEGER NOT NULL)"
+            )
+            con.execute(
+                "CREATE TABLE tracker_spans (id INTEGER PRIMARY KEY AUTOINCREMENT, start_ts INTEGER NOT NULL, end_ts INTEGER NOT NULL, end_reason TEXT NOT NULL DEFAULT 'stopped')"
+            )
+            con.execute("CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+            con.execute("INSERT INTO schema_meta VALUES ('phase3a2_upgrade_day', '2026-12-08')")
+            con.execute("INSERT INTO schema_meta VALUES ('phase3a2_upgraded_at', '1796740320')")
+
+            con.execute("INSERT INTO daily_usage VALUES ('2026-12-08', 26947.408, 30371.861, '', 1)")
+            con.execute("INSERT INTO daily_usage VALUES ('2026-12-09', 19695.0, 21804.488, '', 0)")
+            con.execute("INSERT INTO app_usage VALUES ('2026-12-08', 'chrome.exe', 'Google Chrome', 22196.095)")
+            con.execute("INSERT INTO app_usage VALUES ('2026-12-08', 'Unknown', 'Unknown', 4710.0)")
+            con.execute("INSERT INTO app_usage VALUES ('2026-12-09', 'chrome.exe', 'Google Chrome', 18762.0)")
+            con.execute("INSERT INTO app_usage VALUES ('2026-12-09', 'Unknown', 'Unknown', 933.0)")
+
+            # Hidden-desktop Unknown sessions across the 3 exact spans
+            con.execute("INSERT INTO usage_sessions (date, hour, exe_name, display_name, session_type, start_ts, end_ts, duration_sec) VALUES ('2026-12-08', 20, 'Unknown', 'Unknown', 'active', 1796740388, 1796745098, 4710)")
+            con.execute("INSERT INTO usage_sessions (date, hour, exe_name, display_name, session_type, start_ts, end_ts, duration_sec) VALUES ('2026-12-09', 1, 'Unknown', 'Unknown', 'active', 1796758433, 1796758593, 160)")
+            con.execute("INSERT INTO usage_sessions (date, hour, exe_name, display_name, session_type, start_ts, end_ts, duration_sec) VALUES ('2026-12-09', 1, 'Unknown', 'Unknown', 'active', 1796760675, 1796761445, 770)")
+            # Real-desktop 1s rows MUST stay untouched as Unknown
+            con.execute("INSERT INTO usage_sessions (date, hour, exe_name, display_name, session_type, start_ts, end_ts, duration_sec) VALUES ('2026-12-09', 1, 'Unknown', 'Unknown', 'active', 1796759170, 1796759171, 1)")
+            con.execute("INSERT INTO usage_sessions (date, hour, exe_name, display_name, session_type, start_ts, end_ts, duration_sec) VALUES ('2026-12-09', 10, 'Unknown', 'Unknown', 'active', 1796793878, 1796793879, 1)")
+            con.execute("INSERT INTO usage_sessions (date, hour, exe_name, display_name, session_type, start_ts, end_ts, duration_sec) VALUES ('2026-12-09', 14, 'Unknown', 'Unknown', 'active', 1796805846, 1796805847, 1)")
+            con.execute("INSERT INTO usage_sessions (date, hour, exe_name, display_name, session_type, start_ts, end_ts, duration_sec) VALUES ('2026-12-09', 14, 'chrome.exe', 'Google Chrome', 'active', 1796806000, 1796824762, 18762)")
+        con.close()
+
+        tr = UsageTracker(db_path=mig_db, seed_boot_uptime=False, enable_file_log=False)
+        try:
+            # Verify second migration run changes nothing
+            second_res = migrate_hidden_desktop_unattributed(tr._conn, HIDDEN_DESKTOP_UNKNOWN_SPANS)
+            self.assertFalse(second_res["migrated"])
+
+            # Verify totals unchanged to the second
+            d8 = tr.get_day_view("2026-12-08", today_override=date(2026, 12, 9))
+            d9 = tr.get_day_view("2026-12-09", today_override=date(2026, 12, 9))
+            self.assertEqual(d8["total_seconds"], 26947)
+            self.assertEqual(d8["app_sum_seconds"], 26906)
+            self.assertEqual(d9["total_seconds"], 19695)
+            self.assertEqual(d9["app_sum_seconds"], 19695)
+
+            d8_unattr = next(a for a in d8["apps"] if a["exe"] == UNATTRIBUTED_EXE)
+            self.assertEqual(d8_unattr["seconds"], 4710)
+            self.assertTrue(d8_unattr["is_unattributed"])
+            self.assertEqual(d8_unattr["note"], UNATTRIBUTED_NOTE)
+            self.assertFalse(any(a["exe"] == "Unknown" for a in d8["apps"]))
+
+            d9_unattr = next(a for a in d9["apps"] if a["exe"] == UNATTRIBUTED_EXE)
+            d9_unk = next(a for a in d9["apps"] if a["exe"] == "Unknown")
+            self.assertEqual(d9_unattr["seconds"], 930)
+            self.assertEqual(d9_unk["seconds"], 3)
+            self.assertEqual(d9_unk["name"], PROTECTED_APP_DISPLAY)
+
+            wk = tr.get_week_view(0, today_override=date(2026, 12, 9))
+            wk_unattr = next(a for a in wk["top_apps"] if a["exe"] == UNATTRIBUTED_EXE)
+            self.assertEqual(wk_unattr["seconds"], 5640)
+            self.assertTrue(wk_unattr["is_unattributed"])
+        finally:
+            tr.stop()
+
+        js = Path("ui/app.js").read_text(encoding="utf-8")
+        self.assertIn("app-row-unattributed", js)
+        self.assertIn("Time recorded while no app could be identified", js)
 
 
 if __name__ == "__main__":

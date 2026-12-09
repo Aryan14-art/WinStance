@@ -39,6 +39,7 @@ ERROR_SHARING_VIOLATION = 32
 INVALID_HANDLE_VALUE = wintypes.HANDLE(-1).value
 CREATE_NO_WINDOW = 0x08000000
 DEFAULT_PAGE_SIZE = 100
+CLEANER_BATCH_SIZE = 250
 TEMP_MIN_AGE_SECONDS = 86400.0  # 24 hours (created AND modified must both exceed 24h)
 
 DRIVE_FIXED = 3
@@ -191,7 +192,7 @@ def is_reparse_or_symlink(path: Path) -> bool:
         return True
     if stat.S_ISLNK(st.st_mode):
         return True
-    attrs = getattr(st, "st_file_attributes", 0)
+    attrs = getattr(st, "st_file_attributes", 0) or 0
     if attrs & FILE_ATTRIBUTE_REPARSE_POINT:
         return True
     return False
@@ -457,6 +458,10 @@ def scan_targets(
     scanned_folders: list[dict[str, str]] = []
     total_files = 0
     total_bytes = 0
+    eligible_files = 0
+    eligible_bytes = 0
+    protected_recent_files = 0
+    protected_recent_bytes = 0
     skipped_reparse = 0
     skipped_inaccessible = 0
     protected_roots = get_protected_app_roots()
@@ -509,6 +514,13 @@ def scan_targets(
                         )
                         total_files += 1
                         total_bytes += size_bytes
+                        is_temp_recent = bool(target.category == "User Temp" and not is_old_24h)
+                        if is_temp_recent:
+                            protected_recent_files += 1
+                            protected_recent_bytes += size_bytes
+                        else:
+                            eligible_files += 1
+                            eligible_bytes += size_bytes
 
                         cat_entry = category_map.setdefault(
                             target.category, {"category": target.category, "count": 0, "bytes": 0}
@@ -526,9 +538,7 @@ def scan_targets(
                                 "mtime_ts": mtime_ts,
                                 "ctime_ts": ctime_ts,
                                 "older_than_24h": is_old_24h,
-                                "temp_protected_recent": bool(
-                                    target.category == "User Temp" and not is_old_24h
-                                ),
+                                "temp_protected_recent": is_temp_recent,
                             }
                         )
             except OSError:
@@ -542,11 +552,29 @@ def scan_targets(
         "items": items,
         "total_files": total_files,
         "total_bytes": total_bytes,
+        "eligible_total": eligible_files,
+        "eligible_bytes": eligible_bytes,
+        "protected_recent_total": protected_recent_files,
+        "protected_recent_bytes": protected_recent_bytes,
         "category_totals": category_totals,
         "scanned_folders": scanned_folders,
         "skipped_reparse": skipped_reparse,
         "skipped_inaccessible": skipped_inaccessible,
     }
+
+
+def filter_cleaner_items(
+    items: list[dict[str, Any]],
+    category: str = "All",
+    older_than_24h: bool = False,
+) -> list[dict[str, Any]]:
+    """Filter scanned items by category and >24h age toggle."""
+    filtered = items
+    if category and category != "All":
+        filtered = [it for it in filtered if it["category"] == category]
+    if older_than_24h:
+        filtered = [it for it in filtered if it["older_than_24h"]]
+    return filtered
 
 
 def paginate_items(
@@ -557,14 +585,15 @@ def paginate_items(
     older_than_24h: bool = False,
 ) -> dict[str, Any]:
     """Filter scanned items by category/age and return a single page for review."""
-    filtered = items
-    if category and category != "All":
-        filtered = [it for it in filtered if it["category"] == category]
-    if older_than_24h:
-        filtered = [it for it in filtered if it["older_than_24h"]]
+    filtered = filter_cleaner_items(items, category=category, older_than_24h=older_than_24h)
 
     total_matching = len(filtered)
     total_matching_bytes = sum(it["size_bytes"] for it in filtered)
+    eligible_matching_count = sum(1 for it in filtered if not it.get("temp_protected_recent"))
+    eligible_matching_bytes = sum(
+        it["size_bytes"] for it in filtered if not it.get("temp_protected_recent")
+    )
+    protected_matching_count = total_matching - eligible_matching_count
     safe_page_size = max(1, int(page_size))
     total_pages = max(1, math.ceil(total_matching / safe_page_size))
     safe_page = min(max(1, int(page)), total_pages)
@@ -578,6 +607,9 @@ def paginate_items(
         "total_pages": total_pages,
         "total_matching": total_matching,
         "total_matching_bytes": total_matching_bytes,
+        "eligible_matching_count": eligible_matching_count,
+        "eligible_matching_bytes": eligible_matching_bytes,
+        "protected_matching_count": protected_matching_count,
     }
 
 
@@ -738,54 +770,193 @@ def evaluate_pre_delete_flags(dw_flags: int) -> tuple[int, Optional[str]]:
     return E_ABORT, f"PreDeleteItem aborted: TSF_DELETE_RECYCLE_IF_POSSIBLE not set (flags=0x{dw_flags:X})"
 
 
-def check_recycle_bin_enabled_for_path(
-    path: Path, size_bytes: int = 0
-) -> tuple[bool, Optional[str]]:
-    """Verify the target volume is a fixed drive with Recycle Bin enabled and sufficient capacity."""
-    try:
-        resolved = os.path.abspath(str(path))
-    except OSError as exc:
-        return False, f"Cannot resolve drive for {path}: {exc}"
+def _format_size_human(num_bytes: int) -> str:
+    if num_bytes < 1024:
+        return f"{num_bytes} B"
+    kb = num_bytes / 1024.0
+    if kb < 1024:
+        return f"{kb:.1f} KB"
+    mb = kb / 1024.0
+    if mb < 1024:
+        return f"{mb:.1f} MB"
+    return f"{mb / 1024.0:.2f} GB"
 
+
+def _resolve_mount_root(path: Path) -> str:
+    resolved = os.path.abspath(str(path))
     mount_buf = ctypes.create_unicode_buffer(261)
-    if not kernel32.GetVolumePathNameW(resolved, mount_buf, len(mount_buf)):
-        drive, _ = os.path.splitdrive(resolved)
-        mount_root = (drive + "\\") if drive else ""
-    else:
-        mount_root = mount_buf.value
+    if kernel32.GetVolumePathNameW(resolved, mount_buf, len(mount_buf)) and mount_buf.value:
+        return mount_buf.value
+    drive, _ = os.path.splitdrive(resolved)
+    return (drive + "\\") if drive else ""
+
+
+def query_recycle_bin_drive_info(path: Path) -> dict[str, Any]:
+    """Read Recycle Bin enabled status, max capacity, and used bytes for path's drive."""
+    try:
+        mount_root = _resolve_mount_root(path)
+    except OSError as exc:
+        return {
+            "mount_root": "",
+            "enabled": False,
+            "max_capacity_bytes": None,
+            "used_bytes": 0,
+            "free_capacity_bytes": 0,
+            "error": f"Cannot resolve drive for {path}: {exc}",
+        }
 
     if not mount_root:
-        return False, f"Cannot determine volume mount point for {path}"
+        return {
+            "mount_root": "",
+            "enabled": False,
+            "max_capacity_bytes": None,
+            "used_bytes": 0,
+            "free_capacity_bytes": 0,
+            "error": f"Cannot determine volume mount point for {path}",
+        }
 
     if kernel32.GetDriveTypeW(mount_root) != DRIVE_FIXED:
-        return False, f"Recycle Bin unavailable on non-fixed drive ({mount_root})"
+        return {
+            "mount_root": mount_root,
+            "enabled": False,
+            "max_capacity_bytes": None,
+            "used_bytes": 0,
+            "free_capacity_bytes": 0,
+            "error": f"Recycle Bin unavailable on non-fixed drive ({mount_root})",
+        }
 
     vol_buf = ctypes.create_unicode_buffer(128)
     if not kernel32.GetVolumeNameForVolumeMountPointW(mount_root, vol_buf, len(vol_buf)):
-        return False, f"Cannot resolve volume GUID for {mount_root}"
+        return {
+            "mount_root": mount_root,
+            "enabled": False,
+            "max_capacity_bytes": None,
+            "used_bytes": 0,
+            "free_capacity_bytes": 0,
+            "error": f"Cannot resolve volume GUID for {mount_root}",
+        }
 
     vol_name = vol_buf.value.strip()
     start = vol_name.find("{")
     end = vol_name.find("}")
     if start < 0 or end <= start:
-        return False, f"Invalid volume GUID for {mount_root}"
+        return {
+            "mount_root": mount_root,
+            "enabled": False,
+            "max_capacity_bytes": None,
+            "used_bytes": 0,
+            "free_capacity_bytes": 0,
+            "error": f"Invalid volume GUID for {mount_root}",
+        }
     guid_key = vol_name[start : end + 1]
-
     reg_path = rf"Software\Microsoft\Windows\CurrentVersion\Explorer\BitBucket\Volume\{guid_key}"
+
+    max_capacity_bytes: Optional[int] = None
     try:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, reg_path) as key:
             nuke, _ = winreg.QueryValueEx(key, "NukeOnDelete")
             if int(nuke) != 0:
-                return False, f"Recycle Bin disabled for drive {mount_root} (NukeOnDelete={nuke})"
+                return {
+                    "mount_root": mount_root,
+                    "enabled": False,
+                    "max_capacity_bytes": 0,
+                    "used_bytes": 0,
+                    "free_capacity_bytes": 0,
+                    "error": f"Recycle Bin disabled for drive {mount_root} (NukeOnDelete={nuke})",
+                }
             try:
                 max_cap_mb, _ = winreg.QueryValueEx(key, "MaxCapacity")
-                if int(max_cap_mb) > 0 and size_bytes > int(max_cap_mb) * 1024 * 1024:
-                    return False, f"File exceeds Recycle Bin max size ({max_cap_mb} MB) on {mount_root}"
+                max_capacity_bytes = max(0, int(max_cap_mb)) * 1024 * 1024
             except OSError:
-                pass
+                max_capacity_bytes = None
     except OSError:
-        return False, f"Recycle Bin settings unavailable for drive {mount_root}"
+        return {
+            "mount_root": mount_root,
+            "enabled": False,
+            "max_capacity_bytes": None,
+            "used_bytes": 0,
+            "free_capacity_bytes": 0,
+            "error": f"Recycle Bin settings unavailable for drive {mount_root}",
+        }
 
+    used_bytes = 0
+    try:
+        info = SHQUERYRBINFO()
+        info.cbSize = ctypes.sizeof(SHQUERYRBINFO)
+        if shell32.SHQueryRecycleBinW(mount_root, ctypes.byref(info)) == 0:
+            used_bytes = max(0, int(info.i64Size))
+    except Exception:
+        used_bytes = 0
+
+    free_capacity_bytes = (
+        max(0, max_capacity_bytes - used_bytes) if max_capacity_bytes is not None else None
+    )
+    return {
+        "mount_root": mount_root,
+        "enabled": True,
+        "max_capacity_bytes": max_capacity_bytes,
+        "used_bytes": used_bytes,
+        "free_capacity_bytes": free_capacity_bytes,
+        "error": None,
+    }
+
+
+def check_recycle_bin_batch_capacity(
+    selected_items: list[dict[str, Any]],
+    bin_info_fn: Optional[Callable[[Path], dict[str, Any]]] = None,
+) -> tuple[bool, Optional[str], dict[str, Any]]:
+    """Verify total selected bytes per drive fit inside each drive's Recycle Bin capacity."""
+    if not selected_items:
+        return True, None, {}
+    info_reader = bin_info_fn or query_recycle_bin_drive_info
+
+    per_drive_bytes: dict[str, int] = {}
+    sample_by_drive: dict[str, Path] = {}
+    for item in selected_items:
+        raw_p = str(item.get("path") or "")
+        if not raw_p:
+            continue
+        p = Path(raw_p)
+        drive, _ = os.path.splitdrive(os.path.abspath(raw_p))
+        key = (drive.upper() + "\\") if drive else "DEFAULT"
+        per_drive_bytes[key] = per_drive_bytes.get(key, 0) + max(0, int(item.get("size_bytes", 0)))
+        if key not in sample_by_drive:
+            sample_by_drive[key] = p
+
+    drive_reports: dict[str, Any] = {}
+    for key, needed_bytes in per_drive_bytes.items():
+        info = info_reader(sample_by_drive[key])
+        drive_reports[key] = {**info, "needed_bytes": needed_bytes}
+        if not info.get("enabled"):
+            return False, str(info.get("error") or f"Recycle Bin disabled for drive {key}"), drive_reports
+        max_cap = info.get("max_capacity_bytes")
+        used = int(info.get("used_bytes") or 0)
+        if max_cap is not None and (max_cap <= 0 or (used + needed_bytes) > max_cap):
+            remaining = max(0, max_cap - used)
+            mount = info.get("mount_root") or key
+            msg = (
+                f"Recycle Bin on {mount} does not have enough capacity: "
+                f"selection needs {_format_size_human(needed_bytes)}, "
+                f"{_format_size_human(used)} is already in the bin, "
+                f"and Recycle Bin capacity is {_format_size_human(max_cap)} "
+                f"({_format_size_human(remaining)} free). Empty the Recycle Bin in Windows or select fewer files."
+            )
+            return False, msg, drive_reports
+
+    return True, None, drive_reports
+
+
+def check_recycle_bin_enabled_for_path(
+    path: Path, size_bytes: int = 0
+) -> tuple[bool, Optional[str]]:
+    """Verify the target volume is a fixed drive with Recycle Bin enabled and sufficient capacity."""
+    info = query_recycle_bin_drive_info(path)
+    if not info["enabled"]:
+        return False, info["error"]
+    max_cap = info.get("max_capacity_bytes")
+    if max_cap is not None and max_cap > 0 and size_bytes > max_cap:
+        max_cap_mb = int(max_cap // (1024 * 1024))
+        return False, f"File exceeds Recycle Bin max size ({max_cap_mb} MB) on {info['mount_root']}"
     return True, None
 
 
@@ -966,18 +1137,157 @@ def _is_within_approved_roots(
     return True, None
 
 
-def delete_cleaner_items(
+def _is_systemic_bin_error(exc: Exception) -> bool:
+    """Return True if failure indicates a fatal Recycle Bin / drive-wide safeguard condition."""
+    msg = str(exc).lower()
+    markers = (
+        "recycle bin disabled",
+        "nukeondelete",
+        "tsf_delete_recycle_if_possible",
+        "predeleteitem aborted",
+        "does not have enough capacity",
+        "recycle bin max size",
+        "cannot resolve drive",
+        "cannot determine volume",
+        "non-fixed drive",
+        "access is denied",
+        "winerror 5",
+        "0x80070005",
+    )
+    return any(m in msg for m in markers)
+
+
+def _process_single_cleaner_item(
+    item_id: str,
+    by_id: dict[str, dict[str, Any]],
+    *,
+    resolved_roots: list[Path],
+    user_temp_resolved_dir: Optional[Path],
+    now: float,
+    trash_fn: Optional[Callable[[str], Any]],
+    bin_policy_fn: Optional[Callable[[Path, int], tuple[bool, Optional[str]]]],
+    log_path: Optional[Path],
+) -> tuple[str, str, int, Optional[str], bool]:
+    """Recheck all safety rules and move one file strictly to Recycle Bin.
+
+    Returns (outcome, reason, size_bytes, skipped_subkind, is_systemic_error).
+    """
+    item = by_id.get(item_id)
+    if item is None:
+        append_cleaner_log("FAILED_UNKNOWN_ID", f"{item_id} (Item not in latest scan)", log_path=log_path)
+        return "failed", "Item not in latest scan", 0, None, False
+
+    raw_path = str(item.get("path") or "")
+    path = Path(raw_path)
+    size_bytes = int(item.get("size_bytes", 0))
+    expected_mtime = item.get("mtime_ts")
+    expected_ctime = item.get("ctime_ts")
+
+    if ".." in path.parts:
+        append_cleaner_log("FAILED_PATH_TRAVERSAL", f"{raw_path} (Path traversal ('..') blocked)", log_path=log_path)
+        return "failed", "Path traversal ('..') blocked", size_bytes, None, False
+    if is_shortcut_file(path):
+        append_cleaner_log("SKIPPED_SHORTCUT", f"{raw_path} (Shortcut file (.lnk/.url))", log_path=log_path)
+        return "skipped", "Shortcut file (.lnk/.url)", size_bytes, "other", False
+    if is_forbidden_path(path):
+        append_cleaner_log("FAILED_FORBIDDEN_PATH", f"{raw_path} (Protected path blocked)", log_path=log_path)
+        return "failed", "Protected path blocked", size_bytes, None, False
+
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        append_cleaner_log("SKIPPED_MISSING", f"{raw_path} (Missing (removed after scan))", log_path=log_path)
+        return "skipped", "Missing (removed after scan)", size_bytes, "other", False
+    except OSError:
+        append_cleaner_log("FAILED_INACCESSIBLE", f"{raw_path} (Inaccessible path)", log_path=log_path)
+        return "failed", "Inaccessible path", size_bytes, None, True
+
+    if stat.S_ISLNK(st.st_mode) or ((getattr(st, "st_file_attributes", 0) or 0) & FILE_ATTRIBUTE_REPARSE_POINT):
+        append_cleaner_log("SKIPPED_REPARSE", f"{raw_path} (Link or junction)", log_path=log_path)
+        return "skipped", "Link or junction", size_bytes, "other", False
+    if stat.S_ISDIR(st.st_mode):
+        append_cleaner_log("SKIPPED_DIRECTORY", f"{raw_path} (Replaced by directory)", log_path=log_path)
+        return "skipped", "Replaced by directory", size_bytes, "other", False
+
+    within_ok, within_err = _is_within_approved_roots(path, resolved_roots)
+    if not within_ok:
+        msg = within_err or "Outside approved folders"
+        append_cleaner_log("FAILED_OUTSIDE_ROOTS", f"{raw_path} ({msg})", log_path=log_path)
+        return "failed", msg, size_bytes, None, False
+
+    is_temp_item = str(item.get("category") or "") == "User Temp"
+    if not is_temp_item and user_temp_resolved_dir is not None and "test_sandbox" not in [p.lower() for p in path.parts]:
+        try:
+            if path.resolve(strict=True).is_relative_to(user_temp_resolved_dir):
+                is_temp_item = True
+        except OSError:
+            pass
+    if is_temp_item:
+        age_m = now - float(st.st_mtime)
+        age_c = now - float(st.st_ctime)
+        if age_m < TEMP_MIN_AGE_SECONDS or age_c < TEMP_MIN_AGE_SECONDS:
+            reason = "Temp file newer than 24h (created or modified)"
+            append_cleaner_log("SKIPPED_TOO_RECENT", f"{raw_path} ({reason})", log_path=log_path)
+            return "skipped", reason, size_bytes, "too_recent", False
+
+    if (
+        int(st.st_size) != size_bytes
+        or (expected_mtime is not None and abs(float(st.st_mtime) - float(expected_mtime)) > 1e-3)
+        or (expected_ctime is not None and abs(float(st.st_ctime) - float(expected_ctime)) > 1e-3)
+    ):
+        reason = "Changed or replaced after scan"
+        append_cleaner_log("SKIPPED_CHANGED_AFTER_SCAN", f"{raw_path} ({reason})", log_path=log_path)
+        return "skipped", reason, size_bytes, "changed", False
+
+    in_use_blocked, in_use_err = _probe_file_in_use(path)
+    if in_use_blocked:
+        if in_use_err == ERROR_SHARING_VIOLATION:
+            append_cleaner_log("SKIPPED_IN_USE", f"{raw_path} (File in use)", log_path=log_path)
+            return "skipped", "File in use", size_bytes, "in_use", False
+        reason = f"In-use check indeterminate (err={in_use_err})"
+        append_cleaner_log("SKIPPED_IN_USE_UNKNOWN", f"{raw_path} ({reason})", log_path=log_path)
+        return "skipped", reason, size_bytes, "in_use", False
+
+    try:
+        if trash_fn is not None:
+            if bin_policy_fn is not None:
+                ok_bin, bin_err = bin_policy_fn(path, size_bytes)
+                if not ok_bin:
+                    raise PermissionError(bin_err or "Recycle Bin disabled for drive")
+            trash_fn(str(path))
+        else:
+            move_to_recycle_bin_strict(
+                str(path),
+                size_bytes=size_bytes,
+                bin_policy_fn=bin_policy_fn,
+            )
+        append_cleaner_log("MOVED_TO_BIN", f"{path} ({size_bytes} bytes)", log_path=log_path)
+        return "moved", "Moved to Recycle Bin", size_bytes, None, False
+    except Exception as exc:
+        # Never fall back to permanent deletion on move failure
+        reason = f"Move failed: {exc}"
+        append_cleaner_log("FAILED_MOVE", f"{raw_path} ({reason})", log_path=log_path)
+        return "failed", reason, size_bytes, None, _is_systemic_bin_error(exc)
+
+
+def delete_cleaner_items_batched(
     item_ids: list[str],
     scanned_items: list[dict[str, Any]],
+    batch_size: int = CLEANER_BATCH_SIZE,
     trash_fn: Optional[Callable[[str], Any]] = None,
     log_path: Optional[Path] = None,
     allowed_roots: Optional[Iterable[Path]] = None,
     bin_policy_fn: Optional[Callable[[Path, int], tuple[bool, Optional[str]]]] = None,
+    bin_info_fn: Optional[Callable[[Path], dict[str, Any]]] = None,
+    cancel_event: Optional[Any] = None,
+    progress_cb: Optional[Callable[[dict[str, Any]], None]] = None,
     now_ts: Optional[float] = None,
+    check_capacity: bool = True,
 ) -> dict[str, Any]:
-    """Recheck every path right before moving ticked files strictly to Recycle Bin (never permanent)."""
-    id_set = set(item_ids or [])
-    if not id_set:
+    """Move selected files in batches of 250 with pre-flight bin capacity check, logging, and cancellation."""
+    ordered_ids = list(dict.fromkeys(item_ids or []))
+    total_selected = len(ordered_ids)
+    if total_selected == 0:
         return {
             "ok": False,
             "moved_count": 0,
@@ -991,12 +1301,55 @@ def delete_cleaner_items(
             "failed_count": 0,
             "errors": 0,
             "failed_reasons": {},
+            "cancelled": False,
+            "cancelled_remaining": 0,
+            "systemic_stopped": False,
+            "systemic_error": None,
+            "blocked_by_capacity": False,
+            "batches_completed": 0,
+            "total_batches": 0,
+            "selected_total": 0,
             "details": [],
             "note": "No files were selected.",
+            "log_path": str(get_cleaner_log_path(log_path)),
         }
 
     now = time.time() if now_ts is None else now_ts
     by_id = {item["id"]: item for item in scanned_items}
+
+    # Pre-flight per-drive Recycle Bin capacity check before moving any file
+    if check_capacity or bin_info_fn is not None:
+        selected_objs = [by_id[iid] for iid in ordered_ids if iid in by_id]
+        cap_ok, cap_err, _cap_details = check_recycle_bin_batch_capacity(
+            selected_objs, bin_info_fn=bin_info_fn
+        )
+        if not cap_ok:
+            append_cleaner_log("CAPACITY_CHECK_REFUSED", str(cap_err), log_path=log_path)
+            return {
+                "ok": False,
+                "blocked_by_capacity": True,
+                "error": cap_err,
+                "moved_count": 0,
+                "moved_bytes": 0,
+                "deleted_count": 0,
+                "deleted_bytes": 0,
+                "deleted_ids": [],
+                "skipped_count": 0,
+                "skipped_in_use": 0,
+                "skipped_reasons": {},
+                "failed_count": 0,
+                "errors": 0,
+                "failed_reasons": {},
+                "cancelled": False,
+                "cancelled_remaining": total_selected,
+                "systemic_stopped": True,
+                "systemic_error": cap_err,
+                "batches_completed": 0,
+                "total_batches": math.ceil(total_selected / max(1, int(batch_size))),
+                "selected_total": total_selected,
+                "details": [],
+                "log_path": str(get_cleaner_log_path(log_path)),
+            }
 
     raw_roots = list(allowed_roots) if allowed_roots is not None else [
         t.path for t in build_default_scan_targets()
@@ -1013,9 +1366,12 @@ def delete_cleaner_items(
         Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local")) / "Temp"
     )
     try:
-        user_temp_key = os.path.normcase(str(user_temp_resolved.resolve()))
+        user_temp_resolved_dir: Optional[Path] = user_temp_resolved.resolve()
     except OSError:
-        user_temp_key = os.path.normcase(str(user_temp_resolved))
+        user_temp_resolved_dir = None
+
+    safe_batch = max(1, int(batch_size))
+    total_batches = math.ceil(total_selected / safe_batch)
 
     deleted_ids: list[str] = []
     moved_bytes = 0
@@ -1025,135 +1381,132 @@ def delete_cleaner_items(
     skipped_reasons: dict[str, int] = {}
     failed_reasons: dict[str, int] = {}
     details: list[dict[str, str]] = []
+    cancelled = False
+    systemic_stopped = False
+    systemic_error: Optional[str] = None
+    processed = 0
+    batches_completed = 0
 
-    def record_skip(reason: str, path_str: str, tag: str) -> None:
-        nonlocal skipped_count
-        skipped_count += 1
-        skipped_reasons[reason] = skipped_reasons.get(reason, 0) + 1
-        details.append({"path": path_str, "status": "skipped", "reason": reason})
-        append_cleaner_log(tag, f"{path_str} ({reason})", log_path=log_path)
+    for b_idx in range(total_batches):
+        if cancel_event is not None and cancel_event.is_set():
+            cancelled = True
+            break
 
-    def record_fail(reason: str, path_str: str, tag: str) -> None:
-        nonlocal failed_count
-        failed_count += 1
-        failed_reasons[reason] = failed_reasons.get(reason, 0) + 1
-        details.append({"path": path_str, "status": "failed", "reason": reason})
-        append_cleaner_log(tag, f"{path_str} ({reason})", log_path=log_path)
+        start_i = b_idx * safe_batch
+        chunk = ordered_ids[start_i : start_i + safe_batch]
+        b_moved = 0
+        b_skipped = 0
+        b_failed = 0
+        b_systemic_msgs: list[str] = []
 
-    for item_id in item_ids:
-        item = by_id.get(item_id)
-        if item is None:
-            record_fail("Item not in latest scan", item_id, "FAILED_UNKNOWN_ID")
-            continue
+        for idx_in_batch, iid in enumerate(chunk):
+            if idx_in_batch > 0 and idx_in_batch % 25 == 0 and cancel_event is not None and cancel_event.is_set():
+                cancelled = True
+                break
 
-        raw_path = str(item.get("path") or "")
-        path = Path(raw_path)
-        size_bytes = int(item.get("size_bytes", 0))
-        expected_mtime = item.get("mtime_ts")
-        expected_ctime = item.get("ctime_ts")
+            outcome, reason, sz, skip_kind, is_sys = _process_single_cleaner_item(
+                iid,
+                by_id,
+                resolved_roots=resolved_roots,
+                user_temp_resolved_dir=user_temp_resolved_dir,
+                now=now,
+                trash_fn=trash_fn,
+                bin_policy_fn=bin_policy_fn,
+                log_path=log_path,
+            )
+            processed += 1
+            raw_p = str((by_id.get(iid) or {}).get("path") or iid)
+            if len(details) < 500:
+                details.append({"path": raw_p, "status": outcome, "reason": reason})
 
-        if ".." in path.parts:
-            record_fail("Path traversal ('..') blocked", raw_path, "FAILED_PATH_TRAVERSAL")
-            continue
-        if is_shortcut_file(path):
-            record_skip("Shortcut file (.lnk/.url)", raw_path, "SKIPPED_SHORTCUT")
-            continue
-        if is_forbidden_path(path):
-            record_fail("Protected path blocked", raw_path, "FAILED_FORBIDDEN_PATH")
-            continue
+            if outcome == "moved":
+                deleted_ids.append(iid)
+                moved_bytes += sz
+                b_moved += 1
+            elif outcome == "skipped":
+                skipped_count += 1
+                b_skipped += 1
+                if skip_kind == "in_use":
+                    skipped_in_use += 1
+                skipped_reasons[reason] = skipped_reasons.get(reason, 0) + 1
+            else:
+                failed_count += 1
+                b_failed += 1
+                failed_reasons[reason] = failed_reasons.get(reason, 0) + 1
+                if is_sys:
+                    b_systemic_msgs.append(reason)
+                    # Immediate stop on fatal Recycle Bin policy / flag / capacity errors
+                    if any(
+                        tok in reason.lower()
+                        for tok in (
+                            "nukeondelete",
+                            "tsf_delete_recycle_if_possible",
+                            "predeleteitem",
+                            "recycle bin disabled",
+                            "recycle bin max size",
+                            "does not have enough capacity",
+                        )
+                    ):
+                        systemic_stopped = True
+                        systemic_error = reason
+                        break
 
-        try:
-            st = os.lstat(path)
-        except FileNotFoundError:
-            record_skip("Missing (removed after scan)", raw_path, "SKIPPED_MISSING")
-            continue
-        except OSError:
-            record_fail("Inaccessible path", raw_path, "FAILED_INACCESSIBLE")
-            continue
-
-        if stat.S_ISLNK(st.st_mode) or (getattr(st, "st_file_attributes", 0) & FILE_ATTRIBUTE_REPARSE_POINT):
-            record_skip("Link or junction", raw_path, "SKIPPED_REPARSE")
-            continue
-        if stat.S_ISDIR(st.st_mode):
-            record_skip("Replaced by directory", raw_path, "SKIPPED_DIRECTORY")
-            continue
-
-        within_ok, within_err = _is_within_approved_roots(path, resolved_roots)
-        if not within_ok:
-            record_fail(within_err or "Outside approved folders", raw_path, "FAILED_OUTSIDE_ROOTS")
-            continue
-
-        is_temp_item = str(item.get("category") or "") == "User Temp"
-        if not is_temp_item and "test_sandbox" not in [p.lower() for p in path.parts]:
-            try:
-                if path.resolve(strict=True).is_relative_to(user_temp_resolved.resolve()):
-                    is_temp_item = True
-            except OSError:
-                pass
-        if is_temp_item:
-            age_m = now - float(st.st_mtime)
-            age_c = now - float(st.st_ctime)
-            if age_m < TEMP_MIN_AGE_SECONDS or age_c < TEMP_MIN_AGE_SECONDS:
-                record_skip(
-                    "Temp file newer than 24h (created or modified)",
-                    raw_path,
-                    "SKIPPED_TOO_RECENT",
+            if progress_cb is not None and (processed % 25 == 0 or processed == total_selected):
+                progress_cb(
+                    {
+                        "processed": processed,
+                        "total": total_selected,
+                        "pct": round((processed / total_selected) * 100.0, 1),
+                        "current_batch": b_idx + 1,
+                        "total_batches": total_batches,
+                        "moved_count": len(deleted_ids),
+                        "moved_bytes": moved_bytes,
+                        "skipped_count": skipped_count,
+                        "failed_count": failed_count,
+                    }
                 )
-                continue
 
         if (
-            int(st.st_size) != size_bytes
-            or (expected_mtime is not None and abs(float(st.st_mtime) - float(expected_mtime)) > 1e-3)
-            or (expected_ctime is not None and abs(float(st.st_ctime) - float(expected_ctime)) > 1e-3)
+            not systemic_stopped
+            and b_moved == 0
+            and b_skipped == 0
+            and b_failed >= min(len(chunk), 5)
+            and b_failed > 0
+            and len(b_systemic_msgs) == b_failed
         ):
-            record_skip("Changed or replaced after scan", raw_path, "SKIPPED_CHANGED_AFTER_SCAN")
-            continue
+            systemic_stopped = True
+            systemic_error = b_systemic_msgs[0]
 
-        in_use_blocked, in_use_err = _probe_file_in_use(path)
-        if in_use_blocked:
-            if in_use_err == ERROR_SHARING_VIOLATION:
-                skipped_in_use += 1
-                record_skip("File in use", raw_path, "SKIPPED_IN_USE")
-            else:
-                record_skip(
-                    f"In-use check indeterminate (err={in_use_err})",
-                    raw_path,
-                    "SKIPPED_IN_USE_UNKNOWN",
-                )
-            continue
+        batches_completed += 1
+        append_cleaner_log(
+            "BATCH_MOVE_TO_BIN",
+            (
+                f"batch={b_idx + 1}/{total_batches}, processed={b_moved + b_skipped + b_failed}, "
+                f"moved={b_moved}, skipped={b_skipped}, failed={b_failed}, "
+                f"cancelled={cancelled}, systemic_stopped={systemic_stopped}"
+            ),
+            log_path=log_path,
+        )
+        if systemic_stopped:
+            append_cleaner_log("BATCH_STOPPED_SYSTEMIC", str(systemic_error), log_path=log_path)
+            break
+        if cancelled:
+            break
 
-        try:
-            if trash_fn is not None:
-                if bin_policy_fn is not None:
-                    ok_bin, bin_err = bin_policy_fn(path, size_bytes)
-                    if not ok_bin:
-                        raise PermissionError(bin_err or "Recycle Bin disabled for drive")
-                trash_fn(str(path))
-            else:
-                move_to_recycle_bin_strict(
-                    str(path),
-                    size_bytes=size_bytes,
-                    bin_policy_fn=bin_policy_fn,
-                )
-            deleted_ids.append(item_id)
-            moved_bytes += size_bytes
-            details.append({"path": raw_path, "status": "moved", "reason": "Moved to Recycle Bin"})
-            append_cleaner_log("MOVED_TO_BIN", f"{path} ({size_bytes} bytes)", log_path=log_path)
-        except Exception as exc:
-            # Never fall back to permanent deletion on move failure
-            record_fail(f"Move failed: {exc}", raw_path, "FAILED_MOVE")
-
+    cancelled_remaining = max(0, total_selected - processed)
     append_cleaner_log(
         "SUMMARY_MOVE_TO_BIN",
         (
             f"moved={len(deleted_ids)}, bytes={moved_bytes}, "
-            f"skipped={skipped_count}, failed={failed_count}"
+            f"skipped={skipped_count}, failed={failed_count}, "
+            f"cancelled_remaining={cancelled_remaining}"
         ),
         log_path=log_path,
     )
 
     return {
         "ok": True,
+        "blocked_by_capacity": False,
         "moved_count": len(deleted_ids),
         "moved_bytes": moved_bytes,
         "deleted_count": len(deleted_ids),
@@ -1165,9 +1518,39 @@ def delete_cleaner_items(
         "failed_count": failed_count,
         "errors": failed_count,
         "failed_reasons": failed_reasons,
+        "cancelled": cancelled,
+        "cancelled_remaining": cancelled_remaining,
+        "systemic_stopped": systemic_stopped,
+        "systemic_error": systemic_error,
+        "batches_completed": batches_completed,
+        "total_batches": total_batches,
+        "selected_total": total_selected,
         "details": details,
         "log_path": str(get_cleaner_log_path(log_path)),
     }
+
+
+def delete_cleaner_items(
+    item_ids: list[str],
+    scanned_items: list[dict[str, Any]],
+    trash_fn: Optional[Callable[[str], Any]] = None,
+    log_path: Optional[Path] = None,
+    allowed_roots: Optional[Iterable[Path]] = None,
+    bin_policy_fn: Optional[Callable[[Path, int], tuple[bool, Optional[str]]]] = None,
+    now_ts: Optional[float] = None,
+) -> dict[str, Any]:
+    """Recheck every path right before moving ticked files strictly to Recycle Bin (never permanent)."""
+    return delete_cleaner_items_batched(
+        item_ids=item_ids,
+        scanned_items=scanned_items,
+        batch_size=max(1, len(item_ids or [])),
+        trash_fn=trash_fn,
+        log_path=log_path,
+        allowed_roots=allowed_roots,
+        bin_policy_fn=bin_policy_fn,
+        now_ts=now_ts,
+        check_capacity=False,
+    )
 
 
 def scan_cleaner(targets: Optional[list[ScanTarget]] = None) -> dict[str, Any]:

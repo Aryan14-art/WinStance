@@ -1137,6 +1137,15 @@ select:focus-visible,
   background: var(--bg-raised);
   border-color: var(--border-color);
 }
+.app-row-unattributed {
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px dashed var(--border-color);
+  background: rgba(255, 255, 255, 0.015);
+  color: var(--text-secondary);
+}
+.app-unattributed-head { color: var(--text-secondary); }
+.progress-fill-muted { background: var(--text-muted); }
 .app-row-top { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; font-size: 12px; width: 100%; min-width: 0; flex-wrap: wrap; }
 .app-row-clickable .progress-bar { width: 100%; }
 .app-row-metrics { display: flex; align-items: baseline; gap: 6px; flex-shrink: 0; white-space: nowrap; }
@@ -1676,6 +1685,20 @@ button:disabled {
 .result-banner {
   font-size: 11.5px; padding: 6px 10px; border-radius: var(--radius-control);
   background: var(--accent-dim); border: 1px solid var(--accent-border); color: var(--text-primary);
+}
+.cleaner-selection-wrap { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.select-view-banner {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+  font-size: 11.5px; padding: 6px 10px; border-radius: var(--radius-control);
+  background: var(--bg-raised); border: 1px solid var(--accent-border); color: var(--text-primary);
+}
+.batch-progress-banner {
+  display: flex; flex-direction: column; gap: 6px;
+  font-size: 11.5px; padding: 7px 10px; border-radius: var(--radius-control);
+  background: var(--bg-raised); border: 1px solid var(--accent-border); color: var(--text-primary);
+}
+.batch-progress-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
 }
 
 .table-card {

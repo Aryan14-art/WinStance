@@ -450,8 +450,12 @@
           <div class="cleaner-meta">
             <div class="cleaner-title-row">
               <span class="card-label" id="cleaner-mode-label">Safe Cleaner Ready</span>
-              <span class="selected-summary" id="cleaner-selected-summary">Selected: 0 files (0 B)</span>
+              <div class="cleaner-selection-wrap">
+                <span class="selected-summary" id="cleaner-selected-summary">Selected: 0 files (0 B)</span>
+                <button class="btn-ghost btn-xs hidden" id="btn-clear-selection" type="button">Clear</button>
+              </div>
             </div>
+            <div class="muted small hidden" id="cleaner-breakdown"></div>
             <span class="muted small">Scope: %LOCALAPPDATA%\Temp (&gt;24h created &amp; modified) &amp; Browser Caches only · Never Passwords, Cookies, History, Site Storage, Documents, or Downloads</span>
           </div>
 
@@ -479,6 +483,17 @@
 
           <div id="cleaner-browser-warn" class="browser-warn hidden"></div>
           <div id="cleaner-installer-warn" class="browser-warn hidden"></div>
+          <div id="cleaner-select-view-banner" class="select-view-banner hidden">
+            <span id="cleaner-select-view-text"></span>
+            <button class="btn-ghost btn-xs" id="btn-select-all-in-view" type="button">Select all in view</button>
+          </div>
+          <div id="cleaner-batch-progress" class="batch-progress-banner hidden">
+            <div class="batch-progress-head">
+              <span id="cleaner-batch-text">Preparing Move to Bin...</span>
+              <button class="btn-ghost btn-xs" id="btn-cancel-batch" type="button">Cancel</button>
+            </div>
+            <div class="progress-bar"><div class="progress-fill" id="cleaner-batch-bar" style="width: 0%"></div></div>
+          </div>
           <div id="cleaner-result-banner" class="result-banner hidden"></div>
         </div>
 
@@ -563,6 +578,30 @@
               <path d="M2.5 4.5h11M6 4.5V3a1 1 0 0 1 1-1h2a1 1 0 0 1 1 1v1.5M4.5 4.5l.6 8.5a1 1 0 0 0 1 .9h3.8a1 1 0 0 0 1-.9l.6-8.5" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/>
             </svg>
             <span>Move to Recycle Bin</span>
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Large Selection Second Confirmation Modal (> 500 files or > 500 MB) -->
+    <div id="confirm-large-delete-modal" class="modal-backdrop hidden">
+      <div class="card modal-box" role="dialog" aria-modal="true" aria-labelledby="confirm-large-title">
+        <div class="modal-head">
+          <div>
+            <div class="card-label" id="confirm-large-title">Confirm Large Move to Recycle Bin</div>
+            <div class="muted small" id="confirm-large-summary" style="margin-top:4px; color: var(--text-primary);"></div>
+          </div>
+          <button class="win-btn" id="btn-close-large-delete-modal" type="button" aria-label="Close large confirmation modal" title="Close">✕</button>
+        </div>
+        <div id="confirm-large-breakdown" class="bin-list"></div>
+        <div id="confirm-large-browser-warn" class="browser-warn hidden"></div>
+        <div class="muted small" style="color: var(--text-primary);">
+          Files go to the Windows Recycle Bin and still use disk space until you empty the Recycle Bin in Windows.
+        </div>
+        <div class="modal-foot">
+          <button class="btn-ghost" id="btn-cancel-large-delete" type="button">Cancel</button>
+          <button class="btn-danger btn-with-icon" id="btn-confirm-large-delete" type="button">
+            <span>Move All to Recycle Bin</span>
           </button>
         </div>
       </div>

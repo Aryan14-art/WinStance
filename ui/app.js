@@ -8,6 +8,8 @@ let pollInFlight = false;
 let pollTimerId = null;
 let uiPaused = Boolean(window.__initialUiPaused);
 let cleanerRenderedOnce = false;
+let batchDeleteRunning = false;
+let cleanerViewAllSelected = false;
 const selectedCleanerMap = new Map();
 
 let usageViewMode = "week";
@@ -101,14 +103,30 @@ function renderAppsCollection(container, apps) {
       const secs = a.seconds ?? (a.minutes || 0) * 60;
       const pct = Math.round((secs / maxAppSec) * 100);
       const shareText = a.share_pct !== undefined ? `${a.share_pct}%` : "";
+      if (a.is_unattributed || a.exe === "Unattributed") {
+        const noteText = a.note || "Time recorded while no app could be identified";
+        return `
+          <div class="app-row app-row-unattributed">
+            <div class="app-row-top">
+              <span class="app-unattributed-head">Unattributed <span class="muted small">· ${escapeHtml(noteText)}</span></span>
+              <span class="app-row-metrics">
+                ${shareText ? `<span class="app-share">${shareText}</span>` : ""}
+                <strong>${formatDuration(a.seconds, a.minutes)}</strong>
+              </span>
+            </div>
+            <div class="progress-bar"><div class="progress-fill progress-fill-muted" style="width:${pct}%"></div></div>
+          </div>
+        `;
+      }
       const vidTag =
         a.video_seconds !== null && a.video_seconds !== undefined && a.video_seconds > 0
           ? `<span class="app-share">(${formatDuration(a.video_seconds)} video)</span>`
           : "";
+      const exeSuffix = a.exe === "Unknown" ? "" : `<span class="app-exe">(${escapeHtml(a.exe)})</span>`;
       return `
         <button type="button" class="app-row app-row-clickable" data-app-exe="${escapeHtml(a.exe)}" title="Click to view daily history">
           <div class="app-row-top">
-            <span>${escapeHtml(a.name)}<span class="app-exe">(${escapeHtml(a.exe)})</span></span>
+            <span>${escapeHtml(a.name)}${exeSuffix}</span>
             <span class="app-row-metrics">
               ${vidTag}
               ${shareText ? `<span class="app-share">${shareText}</span>` : ""}
@@ -853,6 +871,54 @@ function syncSelectAllCheckbox(visibleItems) {
   chkAll.indeterminate = checkedCount > 0 && checkedCount < eligible.length;
 }
 
+function getSelectedSummaryStats() {
+  let totalBytes = 0;
+  const byCat = new Map();
+  for (const item of selectedCleanerMap.values()) {
+    const sz = item.size_bytes || 0;
+    totalBytes += sz;
+    const cat = item.category || "Other";
+    const entry = byCat.get(cat) || { category: cat, count: 0, bytes: 0 };
+    entry.count += 1;
+    entry.bytes += sz;
+    byCat.set(cat, entry);
+  }
+  return {
+    count: selectedCleanerMap.size,
+    totalBytes,
+    categories: Array.from(byCat.values()).sort((a, b) => b.bytes - a.bytes),
+  };
+}
+
+function updateSelectViewBanner(cleaner) {
+  const bannerEl = document.getElementById("cleaner-select-view-banner");
+  const textEl = document.getElementById("cleaner-select-view-text");
+  const btnEl = document.getElementById("btn-select-all-in-view");
+  if (!bannerEl || !textEl || !btnEl) return;
+
+  const visibleItems = getVisibleCleanerItems();
+  const pageEligible = visibleItems.filter((i) => !i.temp_protected_recent);
+  const pageEligibleCount = pageEligible.length;
+  const allPageChecked =
+    pageEligibleCount > 0 && pageEligible.every((i) => selectedCleanerMap.has(i.id));
+  const totalEligibleInView = cleaner?.eligible_matching_count ?? pageEligibleCount;
+  const totalEligibleBytes = cleaner?.eligible_matching_bytes ?? 0;
+
+  if (!cleaner?.scanned || !allPageChecked || totalEligibleInView <= pageEligibleCount) {
+    bannerEl.classList.add("hidden");
+    return;
+  }
+
+  if (cleanerViewAllSelected && selectedCleanerMap.size >= totalEligibleInView) {
+    textEl.textContent = `All ${totalEligibleInView.toLocaleString()} eligible files in this view (${formatBytes(totalEligibleBytes)}) are selected.`;
+    btnEl.classList.add("hidden");
+  } else {
+    textEl.textContent = `${pageEligibleCount.toLocaleString()} ${pageEligibleCount === 1 ? "file" : "files"} on this page selected. Select all ${totalEligibleInView.toLocaleString()} eligible files in this view (${formatBytes(totalEligibleBytes)})?`;
+    btnEl.classList.remove("hidden");
+  }
+  bannerEl.classList.remove("hidden");
+}
+
 function updateSelectionSummary() {
   let totalBytes = 0;
   for (const item of selectedCleanerMap.values()) {
@@ -861,15 +927,19 @@ function updateSelectionSummary() {
   const count = selectedCleanerMap.size;
 
   document.getElementById("cleaner-selected-summary").textContent =
-    `Selected: ${count} ${count === 1 ? "file" : "files"} (${formatBytes(totalBytes)})`;
+    `Selected: ${count.toLocaleString()} ${count === 1 ? "file" : "files"} (${formatBytes(totalBytes)})`;
+
+  const clearBtn = document.getElementById("btn-clear-selection");
+  if (clearBtn) clearBtn.classList.toggle("hidden", count === 0 || batchDeleteRunning);
 
   const btn = document.getElementById("btn-delete-selected");
   const btnLbl = document.getElementById("btn-delete-label");
-  if (btnLbl) btnLbl.textContent = `Move to Bin (${count})`;
-  else btn.textContent = `Move to Bin (${count})`;
-  btn.disabled = count === 0 || !state?.cleaner?.deletion_enabled;
+  if (btnLbl) btnLbl.textContent = `Move to Bin (${count.toLocaleString()})`;
+  else btn.textContent = `Move to Bin (${count.toLocaleString()})`;
+  btn.disabled = count === 0 || !state?.cleaner?.deletion_enabled || batchDeleteRunning;
 
   syncSelectAllCheckbox(getVisibleCleanerItems());
+  updateSelectViewBanner(state?.cleaner);
 }
 
 function renderCategoryPills(cleaner) {
@@ -893,6 +963,7 @@ function renderCategoryPills(cleaner) {
   pillsEl.querySelectorAll(".cat-pill").forEach((btn) => {
     btn.addEventListener("click", () => {
       cleanerCategory = btn.dataset.cat;
+      cleanerViewAllSelected = false;
       loadCleanerPage(1);
     });
   });
@@ -912,13 +983,26 @@ function renderCleanerResultBanner(res) {
     el.textContent = "";
     return;
   }
+  if (res.blocked_by_capacity || (res.ok === false && res.error)) {
+    el.textContent = res.error;
+    el.classList.remove("hidden");
+    return;
+  }
   const moved = res.moved_count ?? res.deleted_count ?? 0;
   const movedBytes = res.moved_bytes ?? res.deleted_bytes ?? 0;
   const skipped = res.skipped_count ?? res.skipped_in_use ?? 0;
   const failed = res.failed_count ?? res.errors ?? 0;
-  const skipText = `${skipped}${formatReasonSummary(res.skipped_reasons)}`;
-  const failText = `${failed}${formatReasonSummary(res.failed_reasons)}`;
-  el.textContent = `Moved: ${moved} (${formatBytes(movedBytes)}) · Skipped: ${skipText} · Failed: ${failText}`;
+  const skipText = `${skipped.toLocaleString()}${formatReasonSummary(res.skipped_reasons)}`;
+  const failText = `${failed.toLocaleString()}${formatReasonSummary(res.failed_reasons)}`;
+  const extra = [];
+  if (res.cancelled && (res.cancelled_remaining ?? 0) > 0) {
+    extra.push(`Cancelled: ${res.cancelled_remaining.toLocaleString()} not processed`);
+  }
+  if (res.systemic_stopped && res.systemic_error) {
+    extra.push(`Stopped: ${res.systemic_error}`);
+  }
+  const extraStr = extra.length ? ` · ${extra.join(" · ")}` : "";
+  el.textContent = `Moved: ${moved.toLocaleString()} (${formatBytes(movedBytes)}) · Skipped: ${skipText} · Failed: ${failText}${extraStr}`;
   el.classList.remove("hidden");
 }
 
@@ -979,16 +1063,30 @@ function renderCleaner(data) {
   cleanerPage = cleaner.page || 1;
 
   const labelEl = document.getElementById("cleaner-mode-label");
+  const breakdownEl = document.getElementById("cleaner-breakdown");
   if (cleaner.scanned) {
     const total = cleaner.total_files ?? 0;
+    const eligibleTotal = cleaner.eligible_total ?? total;
+    const protectedTotal = cleaner.protected_recent_total ?? Math.max(0, total - eligibleTotal);
+    const reparseTotal = cleaner.skipped_reparse ?? 0;
     const sizeText = formatBytes(cleaner.total_bytes || 0);
-    const skipNote = cleaner.skipped_reparse
-      ? ` · Skipped ${cleaner.skipped_reparse} links/junctions`
+    const skipNote = reparseTotal
+      ? ` · Skipped ${reparseTotal} links/junctions`
       : "";
     const sandboxPrefix = cleaner.sandbox_mode ? "Sandbox Mode · " : "";
     labelEl.textContent = `${sandboxPrefix}Found ${total.toLocaleString()} files (${sizeText})${skipNote}`;
+    if (breakdownEl) {
+      breakdownEl.textContent =
+        `Found ${total.toLocaleString()} · Eligible ${eligibleTotal.toLocaleString()} · ` +
+        `Protected or too recent ${protectedTotal.toLocaleString()} · Links/junctions skipped ${reparseTotal.toLocaleString()}`;
+      breakdownEl.classList.remove("hidden");
+    }
   } else {
     labelEl.textContent = cleaner.mode;
+    if (breakdownEl) {
+      breakdownEl.classList.add("hidden");
+      breakdownEl.textContent = "";
+    }
   }
 
   renderBrowserWarning(cleaner);
@@ -1053,8 +1151,12 @@ function renderCleaner(data) {
         return;
       }
       inspectedCleanerId = id;
-      if (e.target.checked && itemObj) selectedCleanerMap.set(id, itemObj);
-      else selectedCleanerMap.delete(id);
+      if (e.target.checked && itemObj) {
+        selectedCleanerMap.set(id, itemObj);
+      } else {
+        selectedCleanerMap.delete(id);
+        cleanerViewAllSelected = false;
+      }
       tbody.querySelectorAll("tr[data-id]").forEach((r) => {
         r.classList.toggle("row-inspected", r.dataset.id === inspectedCleanerId);
       });
@@ -1406,6 +1508,7 @@ function wireEvents() {
 
   document.getElementById("btn-filter-all").addEventListener("click", () => {
     cleanerFilter24h = false;
+    cleanerViewAllSelected = false;
     document.getElementById("btn-filter-all").classList.add("active");
     document.getElementById("btn-filter-24h").classList.remove("active");
     loadCleanerPage(1);
@@ -1413,6 +1516,7 @@ function wireEvents() {
 
   document.getElementById("btn-filter-24h").addEventListener("click", () => {
     cleanerFilter24h = true;
+    cleanerViewAllSelected = false;
     document.getElementById("btn-filter-24h").classList.add("active");
     document.getElementById("btn-filter-all").classList.remove("active");
     loadCleanerPage(1);
@@ -1421,11 +1525,29 @@ function wireEvents() {
   document.getElementById("chk-select-all").addEventListener("change", (e) => {
     if (!state) return;
     const pageItems = getVisibleCleanerItems();
+    if (!e.target.checked) cleanerViewAllSelected = false;
     pageItems.forEach((i) => {
       if (e.target.checked && !i.temp_protected_recent) selectedCleanerMap.set(i.id, i);
       else selectedCleanerMap.delete(i.id);
     });
     renderCleaner(state);
+  });
+
+  document.getElementById("btn-select-all-in-view")?.addEventListener("click", async () => {
+    if (!window.pywebview?.api || !state?.cleaner?.scanned) return;
+    const res = await window.pywebview.api.select_cleaner_view(cleanerCategory, cleanerFilter24h);
+    if (!res?.ok) return;
+    (res.items || []).forEach((it) => selectedCleanerMap.set(it.id, it));
+    cleanerViewAllSelected = true;
+    renderCleaner(state);
+    showToast(`Selected ${res.count.toLocaleString()} eligible files (${formatBytes(res.bytes || 0)}) in this view.`);
+  });
+
+  document.getElementById("btn-clear-selection")?.addEventListener("click", () => {
+    selectedCleanerMap.clear();
+    cleanerViewAllSelected = false;
+    if (state) renderCleaner(state);
+    else updateSelectionSummary();
   });
 
   document.getElementById("btn-page-prev").addEventListener("click", () => {
@@ -1458,6 +1580,7 @@ function wireEvents() {
     try {
       const cleanerResult = await window.pywebview.api.scan_cleaner(CLEANER_PAGE_SIZE);
       selectedCleanerMap.clear();
+      cleanerViewAllSelected = false;
       inspectedCleanerId = null;
       cleanerCategory = "All";
       cleanerFilter24h = false;
@@ -1479,15 +1602,110 @@ function wireEvents() {
     }
   });
 
-  document.getElementById("btn-delete-selected").addEventListener("click", () => {
-    if (!selectedCleanerMap.size) return;
-    let totalBytes = 0;
-    for (const it of selectedCleanerMap.values()) {
-      totalBytes += it.size_bytes || 0;
+  async function runBatchMoveToBin() {
+    if (!window.pywebview?.api || !selectedCleanerMap.size) return;
+    const ids = Array.from(selectedCleanerMap.keys());
+    const progWrap = document.getElementById("cleaner-batch-progress");
+    const progText = document.getElementById("cleaner-batch-text");
+    const progBar = document.getElementById("cleaner-batch-bar");
+    const cancelBtn = document.getElementById("btn-cancel-batch");
+
+    batchDeleteRunning = true;
+    updateSelectionSummary();
+
+    try {
+      let res = null;
+      if (typeof window.pywebview.api.start_delete_selected === "function") {
+        const startRes = await window.pywebview.api.start_delete_selected(
+          ids,
+          cleanerPage,
+          CLEANER_PAGE_SIZE,
+          cleanerCategory,
+          cleanerFilter24h
+        );
+        if (!startRes?.ok) {
+          renderCleanerResultBanner(startRes || { ok: false, error: "Could not start Move to Bin." });
+          showToast(startRes?.error || "Move to Bin stopped.");
+          return;
+        }
+        if (progWrap && progText && progBar) {
+          progText.textContent = `Batch 1 / ${startRes.total_batches || 1} · 0 / ${ids.length.toLocaleString()} files`;
+          progBar.style.width = "0%";
+          if (cancelBtn) cancelBtn.disabled = false;
+          progWrap.classList.remove("hidden");
+        }
+        while (true) {
+          await new Promise((r) => setTimeout(r, 90));
+          const prog = await window.pywebview.api.get_delete_progress(
+            cleanerPage,
+            CLEANER_PAGE_SIZE,
+            cleanerCategory,
+            cleanerFilter24h
+          );
+          if (progText && progBar) {
+            const proc = prog.processed ?? 0;
+            const tot = prog.total ?? ids.length;
+            const pct = prog.pct ?? 0;
+            progText.textContent =
+              `Batch ${prog.current_batch || 1} / ${prog.total_batches || 1} · ` +
+              `${proc.toLocaleString()} / ${tot.toLocaleString()} (${pct}%) · ` +
+              `Moved ${(prog.moved_count || 0).toLocaleString()} · Skipped ${(prog.skipped_count || 0).toLocaleString()} · Failed ${(prog.failed_count || 0).toLocaleString()}`;
+            progBar.style.width = `${pct}%`;
+          }
+          if (prog.done) {
+            res = prog.result;
+            break;
+          }
+        }
+      } else {
+        res = await window.pywebview.api.delete_selected(
+          ids,
+          cleanerPage,
+          CLEANER_PAGE_SIZE,
+          cleanerCategory,
+          cleanerFilter24h
+        );
+      }
+
+      if (res) {
+        if (res.blocked_by_capacity) {
+          renderCleanerResultBanner(res);
+          showToast(res.error || "Insufficient Recycle Bin capacity.");
+          return;
+        }
+        selectedCleanerMap.clear();
+        cleanerViewAllSelected = false;
+        inspectedCleanerId = null;
+        if (state && res.cleaner) {
+          state.cleaner = res.cleaner;
+          renderCleaner(state);
+        }
+        renderCleanerResultBanner(res);
+        const moved = res.moved_count ?? res.deleted_count ?? 0;
+        const skipped = res.skipped_count ?? res.skipped_in_use ?? 0;
+        const failed = res.failed_count ?? res.errors ?? 0;
+        showToast(
+          `Moved ${moved.toLocaleString()} (${formatBytes(res.moved_bytes ?? res.deleted_bytes ?? 0)}) · Skipped ${skipped.toLocaleString()} · Failed ${failed.toLocaleString()}`
+        );
+      }
+    } finally {
+      batchDeleteRunning = false;
+      progWrap?.classList.add("hidden");
+      updateSelectionSummary();
     }
-    const count = selectedCleanerMap.size;
+  }
+
+  document.getElementById("btn-cancel-batch")?.addEventListener("click", async () => {
+    const cancelBtn = document.getElementById("btn-cancel-batch");
+    if (cancelBtn) cancelBtn.disabled = true;
+    await window.pywebview?.api?.cancel_delete_job?.();
+  });
+
+  document.getElementById("btn-delete-selected").addEventListener("click", () => {
+    if (!selectedCleanerMap.size || batchDeleteRunning) return;
+    const stats = getSelectedSummaryStats();
     document.getElementById("confirm-delete-summary").textContent =
-      `Move ${count} ${count === 1 ? "file" : "files"} (${formatBytes(totalBytes)}) to the ${state?.cleaner?.sandbox_mode ? "Mocked Recycle Bin" : "Recycle Bin"}?`;
+      `Move ${stats.count.toLocaleString()} ${stats.count === 1 ? "file" : "files"} (${formatBytes(stats.totalBytes)}) to the ${state?.cleaner?.sandbox_mode ? "Mocked Recycle Bin" : "Recycle Bin"}?`;
     openModal("confirm-delete-modal", "#btn-cancel-delete");
   });
 
@@ -1501,38 +1719,63 @@ function wireEvents() {
 
   document.getElementById("btn-confirm-delete").addEventListener("click", async () => {
     if (!window.pywebview?.api || !selectedCleanerMap.size) return;
+    const stats = getSelectedSummaryStats();
+    const isLarge = stats.count > 500 || stats.totalBytes > 500 * 1024 * 1024;
+    if (isLarge) {
+      closeModal("confirm-delete-modal");
+      document.getElementById("confirm-large-summary").textContent =
+        `Large selection: ${stats.count.toLocaleString()} files (${formatBytes(stats.totalBytes)})`;
+      const breakdownEl = document.getElementById("confirm-large-breakdown");
+      if (breakdownEl) {
+        breakdownEl.innerHTML = stats.categories
+          .map(
+            (c) => `
+              <div class="bin-item">
+                <span>${escapeHtml(c.category)}</span>
+                <span><strong>${c.count.toLocaleString()}</strong> files · ${formatBytes(c.bytes)}</span>
+              </div>
+            `
+          )
+          .join("");
+      }
+      const warnEl = document.getElementById("confirm-large-browser-warn");
+      const running = state?.cleaner?.running_browsers || [];
+      if (warnEl) {
+        if (running.length) {
+          warnEl.textContent = `Running browser warning: ${running.join(", ")} ${running.length === 1 ? "is" : "are"} currently open — active cache files may be skipped.`;
+          warnEl.classList.remove("hidden");
+        } else {
+          warnEl.classList.add("hidden");
+        }
+      }
+      openModal("confirm-large-delete-modal", "#btn-cancel-large-delete");
+      return;
+    }
+
     const btn = document.getElementById("btn-confirm-delete");
     btn.disabled = true;
     btn.textContent = "Moving...";
     try {
-      const ids = Array.from(selectedCleanerMap.keys());
-      const res = await window.pywebview.api.delete_selected(
-        ids,
-        cleanerPage,
-        CLEANER_PAGE_SIZE,
-        cleanerCategory,
-        cleanerFilter24h
-      );
       closeModal("confirm-delete-modal");
-      (res.deleted_ids || []).forEach((id) => selectedCleanerMap.delete(id));
-      // Also clear skipped/errored items from active selection
-      selectedCleanerMap.clear();
-      inspectedCleanerId = null;
-      if (state && res.cleaner) {
-        state.cleaner = res.cleaner;
-        renderCleaner(state);
-      }
-      renderCleanerResultBanner(res);
-      const moved = res.moved_count ?? res.deleted_count ?? 0;
-      const skipped = res.skipped_count ?? res.skipped_in_use ?? 0;
-      const failed = res.failed_count ?? res.errors ?? 0;
-      showToast(
-        `Moved ${moved} (${formatBytes(res.moved_bytes ?? res.deleted_bytes ?? 0)}) · Skipped ${skipped} · Failed ${failed}`
-      );
+      await runBatchMoveToBin();
     } finally {
       btn.disabled = false;
       btn.textContent = "Move to Recycle Bin";
     }
+  });
+
+  document.getElementById("btn-close-large-delete-modal")?.addEventListener("click", () => {
+    closeModal("confirm-large-delete-modal");
+  });
+
+  document.getElementById("btn-cancel-large-delete")?.addEventListener("click", () => {
+    closeModal("confirm-large-delete-modal");
+  });
+
+  document.getElementById("btn-confirm-large-delete")?.addEventListener("click", async () => {
+    if (!window.pywebview?.api || !selectedCleanerMap.size) return;
+    closeModal("confirm-large-delete-modal");
+    await runBatchMoveToBin();
   });
 
   document.getElementById("btn-view-log").addEventListener("click", async () => {
