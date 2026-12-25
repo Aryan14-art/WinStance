@@ -3,24 +3,23 @@
 from __future__ import annotations
 
 from pathlib import Path
-import threading
+import time
 from typing import Any, Callable, Optional
 
 from backend.cleaner import (
-    CLEANER_BATCH_SIZE,
     DEFAULT_PAGE_SIZE,
     SandboxCleanerBackend,
-    build_default_scan_targets,
-    check_recycle_bin_batch_capacity,
-    delete_cleaner_items,
-    delete_cleaner_items_batched,
+    compute_advisor_summary,
     detect_running_browsers,
     detect_running_installers,
-    filter_cleaner_items,
     get_cleaner_log_path,
-    paginate_items,
+    open_path_in_explorer,
+    open_windows_settings as open_windows_shortcut,
+    prune_missing_advisor_items,
+    query_advisor_items,
+    query_recycle_bin_summary,
     read_cleaner_log,
-    scan_cleaner as run_cleaner_scan,
+    run_storage_advisor_scan,
 )
 from backend.config import save_settings
 from backend.sample_data import get_stage1_dashboard
@@ -54,28 +53,42 @@ class LaptopManagerAPI:
         self._on_start_resize = on_start_resize or (lambda _ht: None)
         self._sandbox_cleaner = sandbox_cleaner
         self._last_cleaner_full: Optional[dict[str, Any]] = None
-        self._batch_lock = threading.Lock()
-        self._batch_job: Optional[dict[str, Any]] = None
-        self._batch_cancel_event: Optional[threading.Event] = None
+        self._dismissed_ids: set[str] = set()
+        self._last_prune_ts: float = 0.0
+        self._initial_rbin: Optional[dict[str, Any]] = (
+            {"recycle_bin_count": 4, "recycle_bin_size_bytes": 245 * 1024 * 1024, "recycle_bin_size_mb": 245.0}
+            if sandbox_cleaner is not None
+            else None
+        )
 
     def _build_cleaner_view(
         self,
         page: int = 1,
         page_size: int = DEFAULT_PAGE_SIZE,
         category: str = "All",
-        older_than_24h: bool = False,
+        search: str = "",
+        min_age_days: float = 0,
+        min_size_mb: float = 0,
+        sort_by: str = "size_desc",
     ) -> dict[str, Any]:
         if self._last_cleaner_full is None:
             mode = (
-                "Sandbox Test Mode (Dummy folders & mocked bin only)"
+                "Storage Advisor · Sandbox Test Mode (Read-Only)"
                 if self._sandbox_cleaner is not None
-                else "Safe Cleaner Ready"
+                else "Storage Advisor Ready (Read-Only)"
             )
+            if self._initial_rbin is None and self._sandbox_cleaner is None:
+                self._initial_rbin = query_recycle_bin_summary()
+            rbin = self._initial_rbin or {
+                "recycle_bin_count": 0,
+                "recycle_bin_size_bytes": 0,
+                "recycle_bin_size_mb": 0.0,
+            }
             return {
                 "mode": mode,
-                "deletion_enabled": True,
                 "sandbox_mode": self._sandbox_cleaner is not None,
                 "scanned": False,
+                "scan_duration_ms": 0.0,
                 "running_browsers": [] if self._sandbox_cleaner else detect_running_browsers(),
                 "running_installers": [] if self._sandbox_cleaner else detect_running_installers(),
                 "items": [],
@@ -84,44 +97,63 @@ class LaptopManagerAPI:
                 "total_pages": 1,
                 "total_matching": 0,
                 "total_matching_bytes": 0,
-                "eligible_matching_count": 0,
-                "eligible_matching_bytes": 0,
-                "protected_matching_count": 0,
-                "total_files": 0,
-                "total_bytes": 0,
-                "eligible_total": 0,
-                "protected_recent_total": 0,
-                "category_totals": [],
+                "dismissed_count": 0,
                 "scanned_folders": [],
                 "skipped_reparse": 0,
                 "skipped_inaccessible": 0,
+                "recycle_bin": rbin,
+                "summary": compute_advisor_summary([], recycle_bin=rbin),
+                "active_category": category,
+                "search": search,
+                "min_age_days": min_age_days,
+                "min_size_mb": min_size_mb,
+                "sort_by": sort_by,
             }
 
         full = self._last_cleaner_full
-        paged = paginate_items(
-            full["items"],
+        now_m = time.monotonic()
+        if now_m - self._last_prune_ts >= 1.5:
+            prune_missing_advisor_items(
+                full,
+                deep_recount_caches=False,
+                sandbox_mode=(self._sandbox_cleaner is not None),
+            )
+            self._last_prune_ts = now_m
+        all_items = full["items"]
+        active_items = [it for it in all_items if it.get("id") not in self._dismissed_ids]
+        summary = compute_advisor_summary(
+            active_items,
+            recycle_bin=full.get("recycle_bin"),
+            temp_promoted_bytes=full.get("temp_promoted_bytes", 0),
+        )
+        paged = query_advisor_items(
+            all_items,
+            category=category,
+            search=search,
+            min_age_days=min_age_days,
+            min_size_mb=min_size_mb,
+            sort_by=sort_by,
+            dismissed_ids=self._dismissed_ids,
             page=page,
             page_size=page_size,
-            category=category,
-            older_than_24h=older_than_24h,
         )
         return {
             "mode": full["mode"],
-            "deletion_enabled": True,
             "sandbox_mode": self._sandbox_cleaner is not None,
             "scanned": True,
+            "scan_duration_ms": full.get("scan_duration_ms", 0.0),
             "running_browsers": full["running_browsers"],
             "running_installers": full.get("running_installers", []),
-            "category_totals": full["category_totals"],
             "scanned_folders": full["scanned_folders"],
-            "total_files": full["total_files"],
-            "total_bytes": full["total_bytes"],
-            "eligible_total": full.get("eligible_total", full["total_files"]),
-            "protected_recent_total": full.get("protected_recent_total", 0),
             "skipped_reparse": full["skipped_reparse"],
             "skipped_inaccessible": full["skipped_inaccessible"],
+            "recycle_bin": full.get("recycle_bin", {"recycle_bin_count": 0, "recycle_bin_size_bytes": 0, "recycle_bin_size_mb": 0.0}),
+            "summary": summary,
             "active_category": category,
-            "older_than_24h": older_than_24h,
+            "search": search,
+            "min_age_days": min_age_days,
+            "min_size_mb": min_size_mb,
+            "sort_by": sort_by,
             **paged,
         }
 
@@ -153,241 +185,146 @@ class LaptopManagerAPI:
         return data
 
     def scan_cleaner(self, page_size: int = DEFAULT_PAGE_SIZE) -> dict[str, Any]:
-        """Run a scan across User Temp, Browser Caches (or Sandbox) and Recycle Bin."""
+        """Run a read-only Storage Advisor scan across installers, large files, caches, apps, and Recycle Bin."""
+        self._dismissed_ids.clear()
         if self._sandbox_cleaner is not None:
             self._last_cleaner_full = self._sandbox_cleaner.scan()
         else:
-            self._last_cleaner_full = run_cleaner_scan()
-        return self._build_cleaner_view(page=1, page_size=page_size, category="All", older_than_24h=False)
+            self._last_cleaner_full = run_storage_advisor_scan()
+        self._last_prune_ts = time.monotonic()
+        return self._build_cleaner_view(page=1, page_size=page_size)
 
-    def get_cleaner_page(
+    def sync_cleaner_deleted(
         self,
         page: int = 1,
         page_size: int = DEFAULT_PAGE_SIZE,
         category: str = "All",
-        older_than_24h: bool = False,
+        search: str = "",
+        min_age_days: float = 0,
+        min_size_mb: float = 0,
+        sort_by: str = "size_desc",
+        deep: bool = False,
     ) -> dict[str, Any]:
-        """Return a specific filtered page of the latest scan."""
+        """Remove deleted/emptied items from the last scan and return updated view."""
+        removed_count = 0
+        if self._last_cleaner_full is not None:
+            removed_count = prune_missing_advisor_items(
+                self._last_cleaner_full,
+                deep_recount_caches=bool(deep),
+                sandbox_mode=(self._sandbox_cleaner is not None),
+            )
+            self._last_prune_ts = time.monotonic()
+        view = self._build_cleaner_view(
+            page=page,
+            page_size=page_size,
+            category=category,
+            search=search,
+            min_age_days=float(min_age_days or 0),
+            min_size_mb=float(min_size_mb or 0),
+            sort_by=sort_by or "size_desc",
+        )
+        view["removed_count"] = removed_count
+        return view
+
+    def query_advisor_view(
+        self,
+        page: int = 1,
+        page_size: int = DEFAULT_PAGE_SIZE,
+        category: str = "All",
+        search: str = "",
+        min_age_days: float = 0,
+        min_size_mb: float = 0,
+        sort_by: str = "size_desc",
+    ) -> dict[str, Any]:
+        """Return filtered, searched, sorted, and paginated advisor suggestions."""
+        if self._last_cleaner_full is not None:
+            prune_missing_advisor_items(
+                self._last_cleaner_full,
+                deep_recount_caches=False,
+                sandbox_mode=(self._sandbox_cleaner is not None),
+            )
+            self._last_prune_ts = time.monotonic()
         return self._build_cleaner_view(
             page=page,
             page_size=page_size,
             category=category,
-            older_than_24h=bool(older_than_24h),
+            search=search,
+            min_age_days=float(min_age_days or 0),
+            min_size_mb=float(min_size_mb or 0),
+            sort_by=sort_by or "size_desc",
         )
 
-    def _apply_deleted_ids(self, deleted_set: set[str]) -> None:
-        if not deleted_set or self._last_cleaner_full is None:
-            return
-        remaining = [
-            it for it in self._last_cleaner_full["items"] if it["id"] not in deleted_set
-        ]
-        cat_map: dict[str, dict[str, Any]] = {}
-        total_bytes = 0
-        eligible_total = 0
-        protected_total = 0
-        for it in remaining:
-            total_bytes += it["size_bytes"]
-            if it.get("temp_protected_recent"):
-                protected_total += 1
-            else:
-                eligible_total += 1
-            ce = cat_map.setdefault(
-                it["category"], {"category": it["category"], "count": 0, "bytes": 0}
-            )
-            ce["count"] += 1
-            ce["bytes"] += it["size_bytes"]
-        cat_list = sorted(cat_map.values(), key=lambda c: c["bytes"], reverse=True)
-        self._last_cleaner_full["items"] = remaining
-        self._last_cleaner_full["total_files"] = len(remaining)
-        self._last_cleaner_full["total_bytes"] = total_bytes
-        self._last_cleaner_full["eligible_total"] = eligible_total
-        self._last_cleaner_full["protected_recent_total"] = protected_total
-        self._last_cleaner_full["category_totals"] = [
-            {"category": "All", "count": len(remaining), "bytes": total_bytes},
-            *cat_list,
-        ]
-
-    def select_cleaner_view(
-        self, category: str = "All", older_than_24h: bool = False
-    ) -> dict[str, Any]:
-        """Return all eligible item IDs/metadata matching the active filter and category."""
-        if self._last_cleaner_full is None:
-            return {"ok": False, "count": 0, "bytes": 0, "items": []}
-        filtered = filter_cleaner_items(
-            self._last_cleaner_full["items"],
-            category=category,
-            older_than_24h=bool(older_than_24h),
-        )
-        eligible = [it for it in filtered if not it.get("temp_protected_recent")]
-        light = [
-            {"id": it["id"], "category": it["category"], "size_bytes": it["size_bytes"]}
-            for it in eligible
-        ]
-        return {
-            "ok": True,
-            "count": len(light),
-            "bytes": sum(x["size_bytes"] for x in light),
-            "items": light,
-        }
-
-    def start_delete_selected(
+    def dismiss_advisor_item(
         self,
-        item_ids: list[str],
+        item_id: str,
         page: int = 1,
         page_size: int = DEFAULT_PAGE_SIZE,
         category: str = "All",
-        older_than_24h: bool = False,
+        search: str = "",
+        min_age_days: float = 0,
+        min_size_mb: float = 0,
+        sort_by: str = "size_desc",
     ) -> dict[str, Any]:
-        """Check Recycle Bin capacity, then execute batched Move to Bin asynchronously."""
-        if self._last_cleaner_full is None:
-            return {"ok": False, "error": "Please scan before deleting files."}
-        ordered_ids = list(dict.fromkeys(item_ids or []))
-        if not ordered_ids:
-            return {"ok": False, "error": "No files were selected."}
-
-        with self._batch_lock:
-            if self._batch_job is not None and not self._batch_job.get("done"):
-                return {"ok": False, "error": "A Move to Bin job is already running."}
-
-        scanned = self._last_cleaner_full["items"]
-        by_id = {it["id"]: it for it in scanned}
-        selected_objs = [by_id[iid] for iid in ordered_ids if iid in by_id]
-        if self._sandbox_cleaner is None:
-            cap_ok, cap_err, _ = check_recycle_bin_batch_capacity(selected_objs)
-            if not cap_ok:
-                return {"ok": False, "blocked_by_capacity": True, "error": cap_err}
-
-        trash_fn = self._sandbox_cleaner.move_to_mock_bin if self._sandbox_cleaner else None
-        log_path = self._sandbox_cleaner.log_path if self._sandbox_cleaner else None
-        allowed_roots = (
-            [self._sandbox_cleaner.temp_dir, self._sandbox_cleaner.cache_dir]
-            if self._sandbox_cleaner is not None
-            else [t.path for t in build_default_scan_targets()]
-        )
-
-        cancel_ev = threading.Event()
-        total_batches = max(1, (len(ordered_ids) + CLEANER_BATCH_SIZE - 1) // CLEANER_BATCH_SIZE)
-        with self._batch_lock:
-            self._batch_cancel_event = cancel_ev
-            self._batch_job = {
-                "done": False,
-                "processed": 0,
-                "total": len(ordered_ids),
-                "pct": 0.0,
-                "current_batch": 1,
-                "total_batches": total_batches,
-                "moved_count": 0,
-                "moved_bytes": 0,
-                "skipped_count": 0,
-                "failed_count": 0,
-                "result": None,
-            }
-
-        def on_prog(p: dict[str, Any]) -> None:
-            with self._batch_lock:
-                if self._batch_job is not None:
-                    self._batch_job.update(p)
-
-        def worker() -> None:
-            res = delete_cleaner_items_batched(
-                item_ids=ordered_ids,
-                scanned_items=scanned,
-                batch_size=CLEANER_BATCH_SIZE,
-                trash_fn=trash_fn,
-                log_path=log_path,
-                allowed_roots=allowed_roots,
-                cancel_event=cancel_ev,
-                progress_cb=on_prog,
-                check_capacity=(self._sandbox_cleaner is None),
-            )
-            self._apply_deleted_ids(set(res.get("deleted_ids", [])))
-            with self._batch_lock:
-                if self._batch_job is not None:
-                    self._batch_job.update(
-                        {
-                            "done": True,
-                            "processed": res.get("selected_total", len(ordered_ids)) - res.get("cancelled_remaining", 0),
-                            "pct": 100.0 if not res.get("cancelled") else self._batch_job.get("pct", 0.0),
-                            "moved_count": res.get("moved_count", 0),
-                            "moved_bytes": res.get("moved_bytes", 0),
-                            "skipped_count": res.get("skipped_count", 0),
-                            "failed_count": res.get("failed_count", 0),
-                            "result": res,
-                        }
-                    )
-
-        threading.Thread(target=worker, daemon=True, name="CleanerBatchWorker").start()
-        return {"ok": True, "total": len(ordered_ids), "total_batches": total_batches}
-
-    def get_delete_progress(
-        self,
-        page: int = 1,
-        page_size: int = DEFAULT_PAGE_SIZE,
-        category: str = "All",
-        older_than_24h: bool = False,
-    ) -> dict[str, Any]:
-        """Return live progress and final summary/page view for the active batch Move to Bin job."""
-        with self._batch_lock:
-            job = dict(self._batch_job) if self._batch_job is not None else None
-        if job is None:
-            return {"done": True, "result": None}
-        if job.get("done") and job.get("result") is not None:
-            res = dict(job["result"])
-            res.pop("details", None)
-            res["cleaner"] = self._build_cleaner_view(
-                page=page,
-                page_size=page_size,
-                category=category,
-                older_than_24h=bool(older_than_24h),
-            )
-            job["result"] = res
-        return job
-
-    def cancel_delete_job(self) -> dict[str, bool]:
-        """Request immediate cancellation of the active batched Move to Bin job."""
-        with self._batch_lock:
-            if self._batch_cancel_event is not None:
-                self._batch_cancel_event.set()
-                return {"ok": True}
-        return {"ok": False}
-
-    def delete_selected(
-        self,
-        item_ids: list[str],
-        page: int = 1,
-        page_size: int = DEFAULT_PAGE_SIZE,
-        category: str = "All",
-        older_than_24h: bool = False,
-    ) -> dict[str, Any]:
-        """Move only ticked scanned items to Recycle Bin (or mocked bin in sandbox mode)."""
-        if self._last_cleaner_full is None:
-            return {"ok": False, "error": "Please scan before deleting files."}
-
-        trash_fn = self._sandbox_cleaner.move_to_mock_bin if self._sandbox_cleaner else None
-        log_path = self._sandbox_cleaner.log_path if self._sandbox_cleaner else None
-        allowed_roots = (
-            [self._sandbox_cleaner.temp_dir, self._sandbox_cleaner.cache_dir]
-            if self._sandbox_cleaner is not None
-            else [t.path for t in build_default_scan_targets()]
-        )
-
-        res = delete_cleaner_items(
-            item_ids=list(item_ids or []),
-            scanned_items=self._last_cleaner_full["items"],
-            trash_fn=trash_fn,
-            log_path=log_path,
-            allowed_roots=allowed_roots,
-        )
-
-        self._apply_deleted_ids(set(res.get("deleted_ids", [])))
-
-        res["cleaner"] = self._build_cleaner_view(
+        """Hide one suggestion for this session and recalculate reclaimable totals."""
+        if item_id:
+            self._dismissed_ids.add(str(item_id))
+        return self._build_cleaner_view(
             page=page,
             page_size=page_size,
             category=category,
-            older_than_24h=bool(older_than_24h),
+            search=search,
+            min_age_days=float(min_age_days or 0),
+            min_size_mb=float(min_size_mb or 0),
+            sort_by=sort_by or "size_desc",
         )
+
+    def restore_dismissed_advisor_items(
+        self,
+        page: int = 1,
+        page_size: int = DEFAULT_PAGE_SIZE,
+        category: str = "All",
+        search: str = "",
+        min_age_days: float = 0,
+        min_size_mb: float = 0,
+        sort_by: str = "size_desc",
+    ) -> dict[str, Any]:
+        """Restore all session-dismissed suggestions."""
+        self._dismissed_ids.clear()
+        return self._build_cleaner_view(
+            page=page,
+            page_size=page_size,
+            category=category,
+            search=search,
+            min_age_days=float(min_age_days or 0),
+            min_size_mb=float(min_size_mb or 0),
+            sort_by=sort_by or "size_desc",
+        )
+
+    def open_in_explorer(self, target_path: str) -> dict[str, Any]:
+        """Validate path and open File Explorer selecting that file or opening that folder."""
+        log_path = self._sandbox_cleaner.log_path if self._sandbox_cleaner else None
+        res = open_path_in_explorer(
+            target_path,
+            sandbox_mode=(self._sandbox_cleaner is not None),
+            log_path=log_path,
+        )
+        if res.get("missing") and self._last_cleaner_full is not None:
+            prune_missing_advisor_items(
+                self._last_cleaner_full,
+                deep_recount_caches=False,
+                sandbox_mode=(self._sandbox_cleaner is not None),
+            )
+            self._last_prune_ts = time.monotonic()
         return res
+
+    def open_windows_settings(self, target_key: str) -> dict[str, Any]:
+        """Open Windows Apps & Features, Storage Sense, or Recycle Bin safely."""
+        log_path = self._sandbox_cleaner.log_path if self._sandbox_cleaner else None
+        return open_windows_shortcut(
+            target_key,
+            sandbox_mode=(self._sandbox_cleaner is not None),
+            log_path=log_path,
+        )
 
     def get_usage_day(self, date_str: str) -> dict[str, Any]:
         """Return Day view usage summary, 24-hour breakdown, and all recorded apps for a date."""

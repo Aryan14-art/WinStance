@@ -1,4 +1,4 @@
-"""Cleaner scanner and safe deletion engine (Stages 4-5: Temp, Browser Caches, Recycle Bin)."""
+"""Read-only Storage Advisor engine: installers, large/old files, grouped caches, installed apps, and Explorer navigation."""
 
 from __future__ import annotations
 
@@ -7,11 +7,9 @@ from ctypes import wintypes
 from dataclasses import dataclass
 from datetime import datetime
 import hashlib
-import json
 import math
 import os
 from pathlib import Path
-import shutil
 import stat
 import subprocess
 import sys
@@ -24,42 +22,38 @@ import psutil
 
 from backend.config import get_data_dir, get_resource_dir
 
-ole32 = ctypes.windll.ole32
-kernel32 = ctypes.windll.kernel32
 shell32 = ctypes.windll.shell32
 
 FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
-FILE_ATTRIBUTE_NORMAL = 0x00000080
-GENERIC_READ = 0x80000000
-GENERIC_WRITE = 0x40000000
-FILE_SHARE_READ = 0x00000001
-FILE_SHARE_WRITE = 0x00000002
-OPEN_EXISTING = 3
-ERROR_SHARING_VIOLATION = 32
-INVALID_HANDLE_VALUE = wintypes.HANDLE(-1).value
 CREATE_NO_WINDOW = 0x08000000
-DEFAULT_PAGE_SIZE = 100
-CLEANER_BATCH_SIZE = 250
+DEFAULT_PAGE_SIZE = 50
 TEMP_MIN_AGE_SECONDS = 86400.0  # 24 hours (created AND modified must both exceed 24h)
+DEFAULT_LARGE_FILE_MIN_BYTES = 50 * 1024 * 1024  # 50 MB
+DEFAULT_ARCHIVE_MIN_BYTES = 25 * 1024 * 1024  # 25 MB
+DEFAULT_DEV_CACHE_MIN_BYTES = 5 * 1024 * 1024  # 5 MB
 
-DRIVE_FIXED = 3
+ADVISOR_CATEGORIES = (
+    "All",
+    "Installers",
+    "Large & Old Files",
+    "Caches & Temp",
+    "Installed Programs",
+)
 
-# Win32 COM IFileOperation / IFileOperationProgressSink constants
-S_OK = 0
-E_NOINTERFACE = -2147467262  # 0x80004002
-E_ABORT = -2147467260        # 0x80004004
-CLSCTX_INPROC_SERVER = 0x1
-CLSCTX_LOCAL_SERVER = 0x4
-COINIT_APARTMENTTHREADED = 0x2
-FOF_SILENT = 0x0004
-FOF_NOCONFIRMATION = 0x0010
-FOF_ALLOWUNDO = 0x0040
-FOF_NOERRORUI = 0x0400
-FOFX_RECYCLEONDELETE = 0x00080000
-FOFX_EARLYFAILURE = 0x01000000
-FOFX_ADDUNDORECORD = 0x20000000
-TSF_DELETE_RECYCLE_IF_POSSIBLE = 0x0080
-
+INSTALLER_EXTENSIONS = {".exe", ".msi", ".msix", ".msixbundle", ".cab"}
+INSTALLER_HINT_TOKENS = ("setup", "install", "installer", "update", "redist", "vc_redist", "bootstrap")
+ARCHIVE_AND_IMAGE_EXTENSIONS = {
+    ".zip",
+    ".7z",
+    ".rar",
+    ".iso",
+    ".img",
+    ".vhd",
+    ".vhdx",
+    ".tar",
+    ".gz",
+    ".xz",
+}
 SHORTCUT_EXTENSIONS = {".lnk", ".url"}
 
 CHROMIUM_CACHE_SUBDIRS = (
@@ -81,15 +75,6 @@ FIREFOX_CACHE_SUBDIRS = (
     "jumpListCache",
     "thumbnails",
 )
-
-FORBIDDEN_USER_DIRS = {
-    "documents",
-    "downloads",
-    "desktop",
-    "pictures",
-    "videos",
-    "music",
-}
 
 FORBIDDEN_BROWSER_DIRS = {
     "local storage",
@@ -120,6 +105,20 @@ FORBIDDEN_FILENAMES = {
     "webappsstore.sqlite",
 }
 
+SKIP_WALK_DIR_NAMES = {
+    ".git",
+    ".hg",
+    ".svn",
+    "node_modules",
+    ".venv",
+    "venv",
+    "__pycache__",
+    "$recycle.bin",
+    "system volume information",
+    "ebwebview",
+    "pywebview",
+}
+
 BROWSER_PROCESS_MAP = {
     "chrome.exe": "Google Chrome",
     "msedge.exe": "Microsoft Edge",
@@ -138,6 +137,12 @@ INSTALLER_EXACT_EXES = {
     "unins000.exe",
 }
 
+ALLOWED_SETTINGS_SHORTCUTS = {
+    "apps": "ms-settings:appsfeatures",
+    "storage": "ms-settings:storagesense",
+    "recycle_bin": "shell:RecycleBinFolder",
+}
+
 
 class SHQUERYRBINFO(ctypes.Structure):
     _fields_ = [
@@ -154,7 +159,7 @@ class ScanTarget:
 
 
 def get_cleaner_log_path(log_path: Optional[Path] = None) -> Path:
-    """Return the path to the local cleaner action log."""
+    """Return the path to the local cleaner/advisor activity log."""
     path = log_path or (get_data_dir() / "cleaner.log")
     path.parent.mkdir(parents=True, exist_ok=True)
     return path
@@ -198,13 +203,25 @@ def is_reparse_or_symlink(path: Path) -> bool:
     return False
 
 
+def _has_no_reparse_ancestors(path: Path) -> bool:
+    """Return True iff path and every existing parent folder up to drive root have no reparse points."""
+    cur = path
+    while True:
+        if cur.exists() and is_reparse_or_symlink(cur):
+            return False
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+    return True
+
+
 def is_shortcut_file(path: Path) -> bool:
     """Return True for Windows shortcut files (.lnk, .url)."""
     return path.suffix.lower() in SHORTCUT_EXTENSIONS
 
 
 def get_protected_app_roots() -> list[Path]:
-    """Return resolved directories belonging to Laptop Manager that the cleaner must never touch."""
+    """Return resolved directories belonging to Laptop Manager that scans must never suggest."""
     roots: list[Path] = []
     candidates: list[Path] = [get_data_dir()]
     res_dir = get_resource_dir()
@@ -230,7 +247,7 @@ def get_protected_app_roots() -> list[Path]:
 def is_app_protected_path(
     path: Path, protected_roots: Optional[list[Path]] = None
 ) -> bool:
-    """Return True if path is inside the app, its data/webview dir, or a PyInstaller _MEI* temp dir."""
+    """Return True if path is inside Laptop Manager, its data/webview dir, or a PyInstaller _MEI* temp dir."""
     parts_lower = [p.lower() for p in path.parts]
     if any(p.startswith("_mei") for p in parts_lower):
         return True
@@ -259,93 +276,67 @@ def is_app_protected_path(
     return False
 
 
-def is_forbidden_path(path: Path) -> bool:
-    """Ensure sensitive user folders, passwords, cookies, history, and site storage are never touched."""
+def is_sensitive_browser_path(path: Path) -> bool:
+    """Return True if path belongs to passwords, cookies, history, or site storage."""
     lower_name = path.name.lower()
     if lower_name in FORBIDDEN_FILENAMES:
         return True
     parts_lower = {p.lower() for p in path.parts}
-    if parts_lower & FORBIDDEN_BROWSER_DIRS:
-        return True
-    if parts_lower & FORBIDDEN_USER_DIRS:
-        if "test_sandbox" not in parts_lower:
-            return True
-    return False
+    return bool(parts_lower & FORBIDDEN_BROWSER_DIRS)
 
 
-def _to_win32_long_path(path: Path) -> str:
-    """Convert path to a Win32 \\\\?\\ extended path for APIs supporting long paths."""
-    raw = os.path.abspath(str(path))
-    if raw.startswith("\\\\?\\"):
-        return raw
-    if raw.startswith("\\\\"):
-        return "\\\\?\\UNC\\" + raw[2:]
-    return "\\\\?\\" + raw
+def _make_item_id(prefix: str, key: str) -> str:
+    digest = hashlib.sha1(f"{prefix}:{key}".encode("utf-8", errors="ignore")).hexdigest()[:16]
+    return f"{prefix}_{digest}"
 
 
-def _has_no_reparse_ancestors(path: Path) -> bool:
-    """Return True iff path and every existing parent folder up to drive root have no reparse points."""
-    cur = path
-    while True:
-        if cur.exists() and is_reparse_or_symlink(cur):
-            return False
-        if cur.parent == cur:
-            break
-        cur = cur.parent
-    return True
+def _format_size_human(num_bytes: int) -> str:
+    if num_bytes < 1024:
+        return f"{num_bytes} B"
+    kb = num_bytes / 1024.0
+    if kb < 1024:
+        return f"{kb:.1f} KB"
+    mb = kb / 1024.0
+    if mb < 1024:
+        return f"{mb:.1f} MB"
+    return f"{mb / 1024.0:.2f} GB"
 
 
-def _probe_file_in_use(path: Path) -> tuple[bool, Optional[int]]:
-    """Probe exclusive access using long-path-safe CreateFileW; skip if in use OR status unknown."""
-    kernel32.CreateFileW.restype = wintypes.HANDLE
-    long_p = _to_win32_long_path(path)
-    handle = kernel32.CreateFileW(
-        long_p,
-        GENERIC_READ,
-        0,  # exclusive check: fails with ERROR_SHARING_VIOLATION if open anywhere
-        None,
-        OPEN_EXISTING,
-        FILE_ATTRIBUTE_NORMAL,
-        None,
-    )
-    if handle == INVALID_HANDLE_VALUE:
-        err = int(kernel32.GetLastError())
-        return True, (err if err != 0 else -1)
-    kernel32.CloseHandle(handle)
-    return False, None
-
-
-def is_file_in_use(path: Path) -> bool:
-    """Return True if file is open elsewhere OR in-use status cannot be determined."""
-    blocked, _ = _probe_file_in_use(path)
-    return blocked
+def _format_age_label(age_days: float) -> str:
+    if age_days < 1.0:
+        return "< 24 hours ago"
+    whole = int(age_days)
+    if whole == 1:
+        return "1 day ago"
+    return f"{whole} days ago"
 
 
 def detect_running_browsers() -> list[str]:
-    """Return sorted friendly names of browsers currently running."""
-    running: set[str] = set()
+    """Return friendly names of running web browsers so the UI can warn before manual cache cleanup."""
+    found: set[str] = set()
     try:
         for proc in psutil.process_iter(["name"]):
             name = (proc.info.get("name") or "").lower()
             if name in BROWSER_PROCESS_MAP:
-                running.add(BROWSER_PROCESS_MAP[name])
+                found.add(BROWSER_PROCESS_MAP[name])
     except Exception:
         pass
-    return sorted(running)
+    return sorted(found)
 
 
 def detect_running_installers() -> list[str]:
-    """Return sorted executable names of running installer or setup processes."""
+    """Return names of running installer or setup processes."""
     found: set[str] = set()
     try:
         for proc in psutil.process_iter(["name"]):
             raw_name = proc.info.get("name") or ""
-            low = raw_name.lower()
-            if not low:
+            lower_name = raw_name.lower()
+            if not lower_name:
                 continue
             if (
-                low in INSTALLER_EXACT_EXES
-                or (low.endswith(".exe") and ("setup" in low or "installer" in low or low.startswith("unins")))
+                lower_name in INSTALLER_EXACT_EXES
+                or ("setup" in lower_name and lower_name.endswith(".exe"))
+                or ("installer" in lower_name and lower_name.endswith(".exe"))
             ):
                 found.add(raw_name)
     except Exception:
@@ -353,72 +344,95 @@ def detect_running_installers() -> list[str]:
     return sorted(found)
 
 
-def build_default_scan_targets(
+def query_recycle_bin_summary() -> dict[str, Any]:
+    """Read Windows Recycle Bin total item count and size via SHQueryRecycleBinW (<1 ms)."""
+    total_count = 0
+    total_size_bytes = 0
+    try:
+        info = SHQUERYRBINFO()
+        info.cbSize = ctypes.sizeof(SHQUERYRBINFO)
+        if shell32.SHQueryRecycleBinW(None, ctypes.byref(info)) == 0:
+            total_count = max(0, int(info.i64NumItems))
+            total_size_bytes = max(0, int(info.i64Size))
+    except Exception:
+        pass
+    return {
+        "recycle_bin_count": total_count,
+        "recycle_bin_size_bytes": total_size_bytes,
+        "recycle_bin_size_mb": round(total_size_bytes / (1024 * 1024), 1),
+    }
+
+
+def _resolve_local_appdata(local_app_data: Optional[Path] = None) -> Path:
+    if local_app_data is not None:
+        return Path(local_app_data)
+    env_lad = os.environ.get("LOCALAPPDATA")
+    return Path(env_lad) if env_lad else (Path.home() / "AppData" / "Local")
+
+
+def _resolve_user_profile(user_profile: Optional[Path] = None) -> Path:
+    if user_profile is not None:
+        return Path(user_profile)
+    env_home = os.environ.get("USERPROFILE")
+    return Path(env_home) if env_home else Path.home()
+
+
+def build_cache_folder_targets(
     local_app_data: Optional[Path] = None,
     temp_dir: Optional[Path] = None,
+    user_profile: Optional[Path] = None,
 ) -> list[ScanTarget]:
-    """Build the strictly allowlisted list of %LOCALAPPDATA%\\Temp and Browser Cache directories."""
-    lad = local_app_data or Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
-    # Always ignore os.environ['TEMP'] so redirected TEMP can never expose arbitrary drives/folders
-    tmp = temp_dir if temp_dir is not None else (lad / "Temp")
+    """Build exact allowlisted folder targets for grouped Caches & Temp suggestions."""
+    lad = _resolve_local_appdata(local_app_data)
+    home = _resolve_user_profile(user_profile)
+    resolved_temp = temp_dir if temp_dir is not None else (lad / "Temp")
 
     targets: list[ScanTarget] = []
-    seen_resolved: set[str] = set()
-    protected_roots = get_protected_app_roots()
+    seen: set[str] = set()
 
-    def add_target(category: str, candidate: Path) -> None:
-        if (
-            not candidate.exists()
-            or not _has_no_reparse_ancestors(candidate)
-            or is_forbidden_path(candidate)
-            or is_app_protected_path(candidate, protected_roots)
-        ):
+    def add_target(group_label: str, folder: Path) -> None:
+        key = str(folder).lower()
+        if key in seen or not folder.exists():
             return
-        try:
-            if not candidate.is_dir():
-                return
-            key = os.path.normcase(str(candidate.resolve()))
-        except OSError:
+        if is_reparse_or_symlink(folder) or not _has_no_reparse_ancestors(folder):
             return
-        if key in seen_resolved:
+        if is_sensitive_browser_path(folder):
             return
-        seen_resolved.add(key)
-        targets.append(ScanTarget(category=category, path=candidate))
+        seen.add(key)
+        targets.append(ScanTarget(group_label, folder))
 
-    add_target("User Temp", tmp)
+    add_target("User Temp Folder", resolved_temp)
 
+    # Browser cache subfolders across Chromium profiles + Firefox profiles
     chromium_roots = [
-        ("Edge Cache", lad / "Microsoft" / "Edge" / "User Data"),
         ("Chrome Cache", lad / "Google" / "Chrome" / "User Data"),
+        ("Edge Cache", lad / "Microsoft" / "Edge" / "User Data"),
         ("Brave Cache", lad / "BraveSoftware" / "Brave-Browser" / "User Data"),
-        ("Vivaldi Cache", lad / "Vivaldi" / "User Data"),
     ]
-    for category, user_data in chromium_roots:
-        if not user_data.exists() or is_reparse_or_symlink(user_data):
+    for label, root_dir in chromium_roots:
+        if not root_dir.exists() or is_reparse_or_symlink(root_dir):
             continue
         try:
-            with os.scandir(user_data) as entries:
+            with os.scandir(root_dir) as entries:
                 for entry in entries:
                     if not entry.is_dir(follow_symlinks=False):
                         continue
-                    name = entry.name
-                    if name != "Default" and not name.startswith("Profile "):
+                    prof_name = entry.name
+                    if prof_name != "Default" and not prof_name.startswith("Profile "):
                         continue
-                    profile_dir = Path(entry.path)
-                    if is_reparse_or_symlink(profile_dir):
+                    prof_path = Path(entry.path)
+                    if is_reparse_or_symlink(prof_path):
                         continue
                     for sub_parts in CHROMIUM_CACHE_SUBDIRS:
-                        if sub_parts == ("Cache",) and (profile_dir / "Cache" / "Cache_Data").exists():
+                        if sub_parts == ("Cache",) and (prof_path / "Cache" / "Cache_Data").exists():
                             continue
-                        add_target(category, profile_dir.joinpath(*sub_parts))
+                        add_target(label, prof_path.joinpath(*sub_parts))
         except OSError:
-            continue
+            pass
 
-    roaming = Path(os.environ.get("APPDATA") or (Path.home() / "AppData" / "Roaming"))
     for opera_name in ("Opera Stable", "Opera GX Stable"):
-        for base in (lad / "Opera Software" / opera_name, roaming / "Opera Software" / opera_name):
-            if not base.exists() or is_reparse_or_symlink(base):
-                continue
+        base = lad / "Opera Software" / opera_name
+        if base.exists() and not is_reparse_or_symlink(base):
             for sub_parts in CHROMIUM_CACHE_SUBDIRS:
                 if sub_parts == ("Cache",) and (base / "Cache" / "Cache_Data").exists():
                     continue
@@ -439,47 +453,256 @@ def build_default_scan_targets(
         except OSError:
             pass
 
+    # GPU Shader & Crash Dumps & Developer Caches
+    add_target("NVIDIA DXCache", lad / "NVIDIA" / "DXCache")
+    add_target("NVIDIA GLCache", lad / "NVIDIA" / "GLCache")
+    add_target("Direct3D Shader Cache", lad / "D3DSCache")
+    add_target("Windows Crash Dumps", lad / "CrashDumps")
+    add_target("pip Cache", lad / "pip" / "cache")
+    add_target("uv Cache", lad / "uv" / "cache")
+    add_target("npm Cache", lad / "npm-cache")
+    add_target("NuGet Cache", home / ".nuget" / "packages")
+
     return targets
 
 
-def _make_item_id(path_str: str) -> str:
-    return hashlib.sha1(path_str.encode("utf-8", errors="ignore")).hexdigest()[:16]
-
-
-def scan_targets(
-    targets: Iterable[ScanTarget],
-    now_ts: Optional[float] = None,
+def _walk_directory_stats(
+    root: Path,
+    protected_roots: list[Path],
+    now_ts: float,
+    is_temp_dir: bool = False,
 ) -> dict[str, Any]:
-    """Scan allowlisted directories read-only, returning all items and per-category totals."""
-    target_list = list(targets)
-    now = time.time() if now_ts is None else now_ts
-    items: list[dict[str, Any]] = []
-    category_map: dict[str, dict[str, Any]] = {}
-    scanned_folders: list[dict[str, str]] = []
-    total_files = 0
+    """Walk one allowlisted cache/temp root safely, counting files, total bytes, and >24h bytes."""
+    file_count = 0
     total_bytes = 0
-    eligible_files = 0
-    eligible_bytes = 0
-    protected_recent_files = 0
-    protected_recent_bytes = 0
+    old_bytes = 0
+    recent_bytes = 0
+    max_mtime = 0.0
     skipped_reparse = 0
     skipped_inaccessible = 0
-    protected_roots = get_protected_app_roots()
 
-    for target in target_list:
+    stack: list[Path] = [root]
+    while stack:
+        current = stack.pop()
+        try:
+            with os.scandir(current) as it:
+                for entry in it:
+                    entry_path = Path(entry.path)
+                    try:
+                        if (
+                            is_reparse_or_symlink(entry_path)
+                            or is_sensitive_browser_path(entry_path)
+                            or is_app_protected_path(entry_path, protected_roots)
+                        ):
+                            skipped_reparse += 1
+                            continue
+                        if entry.is_dir(follow_symlinks=False):
+                            if entry.name.lower() in SKIP_WALK_DIR_NAMES:
+                                continue
+                            stack.append(entry_path)
+                            continue
+                        if not entry.is_file(follow_symlinks=False):
+                            continue
+                        if is_shortcut_file(entry_path):
+                            skipped_reparse += 1
+                            continue
+                        st = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        skipped_inaccessible += 1
+                        continue
+
+                    sz = int(st.st_size)
+                    mtime = float(st.st_mtime)
+                    ctime = float(st.st_ctime)
+                    file_count += 1
+                    total_bytes += sz
+                    if mtime > max_mtime:
+                        max_mtime = mtime
+                    if is_temp_dir:
+                        is_old = ((now_ts - mtime) >= TEMP_MIN_AGE_SECONDS) and (
+                            (now_ts - ctime) >= TEMP_MIN_AGE_SECONDS
+                        )
+                        if is_old:
+                            old_bytes += sz
+                        else:
+                            recent_bytes += sz
+        except OSError:
+            skipped_inaccessible += 1
+
+    return {
+        "file_count": file_count,
+        "total_bytes": total_bytes,
+        "old_bytes": old_bytes,
+        "recent_bytes": recent_bytes,
+        "max_mtime": max_mtime,
+        "skipped_reparse": skipped_reparse,
+        "skipped_inaccessible": skipped_inaccessible,
+    }
+
+
+def _scan_grouped_caches(
+    targets: list[ScanTarget],
+    protected_roots: list[Path],
+    now_ts: float,
+    temp_dir: Path,
+    dev_cache_min_bytes: int = DEFAULT_DEV_CACHE_MIN_BYTES,
+) -> tuple[list[dict[str, Any]], list[dict[str, str]], int, int]:
+    """Aggregate cache folders into one summary row per cache group."""
+    groups: dict[str, dict[str, Any]] = {}
+    scanned_folders: list[dict[str, str]] = []
+    skipped_reparse = 0
+    skipped_inaccessible = 0
+
+    for target in targets:
         if (
             not target.path.exists()
             or not _has_no_reparse_ancestors(target.path)
-            or is_forbidden_path(target.path)
             or is_app_protected_path(target.path, protected_roots)
         ):
             skipped_reparse += 1
             continue
 
+        is_temp_dir = target.category == "User Temp Folder" or target.path == temp_dir
         scanned_folders.append({"category": target.category, "path": str(target.path)})
-        stack: list[Path] = [target.path]
+        stats = _walk_directory_stats(
+            target.path,
+            protected_roots=protected_roots,
+            now_ts=now_ts,
+            is_temp_dir=is_temp_dir,
+        )
+        skipped_reparse += stats["skipped_reparse"]
+        skipped_inaccessible += stats["skipped_inaccessible"]
+
+        if stats["file_count"] == 0 and stats["total_bytes"] == 0:
+            continue
+
+        grp = groups.setdefault(
+            target.category,
+            {
+                "name": target.category,
+                "paths": [],
+                "file_count": 0,
+                "size_bytes": 0,
+                "old_bytes": 0,
+                "recent_bytes": 0,
+                "max_mtime": 0.0,
+                "is_temp": is_temp_dir,
+            },
+        )
+        grp["paths"].append(target.path)
+        grp["file_count"] += stats["file_count"]
+        grp["size_bytes"] += stats["total_bytes"]
+        grp["old_bytes"] += stats["old_bytes"]
+        grp["recent_bytes"] += stats["recent_bytes"]
+        if stats["max_mtime"] > grp["max_mtime"]:
+            grp["max_mtime"] = stats["max_mtime"]
+
+    suggestions: list[dict[str, Any]] = []
+    for name, grp in groups.items():
+        if name in ("pip Cache", "uv Cache", "npm Cache", "NuGet Cache") and grp["size_bytes"] < dev_cache_min_bytes:
+            continue
+
+        primary_path = grp["paths"][0]
+        if len(grp["paths"]) > 1:
+            # Open parent browser User Data / cache folder if all subpaths share browser root
+            try:
+                common = Path(os.path.commonpath([str(p) for p in grp["paths"]]))
+                if common.exists():
+                    primary_path = common
+            except (ValueError, OSError):
+                pass
+
+        mtime_ts = grp["max_mtime"] or now_ts
+        age_days = max(0.0, (now_ts - mtime_ts) / 86400.0)
+        file_cnt = grp["file_count"]
+        sub_count = len(grp["paths"])
+
+        if grp["is_temp"]:
+            reason = (
+                f"{file_cnt:,} temp files ({_format_size_human(grp['old_bytes'])} >24h old · "
+                f"{_format_size_human(grp['recent_bytes'])} <24h recent)"
+            )
+            confidence = "Safe cache"
+        elif "Cache" in name:
+            reason = (
+                f"{file_cnt:,} cache files across {sub_count} folder"
+                f"{'s' if sub_count != 1 else ''} · Apps rebuild cache if needed"
+            )
+            confidence = "Safe cache"
+        else:
+            reason = f"{file_cnt:,} files · Safe temporary files/dumps"
+            confidence = "Safe cache"
+
+        suggestions.append(
+            {
+                "id": _make_item_id("cache", str(primary_path)),
+                "kind": "cache_folder",
+                "category": "Caches & Temp",
+                "name": name,
+                "subtitle": f"{file_cnt:,} files",
+                "path": str(primary_path),
+                "explorer_target": str(primary_path),
+                "open_is_dir": True,
+                "size_bytes": grp["size_bytes"],
+                "modified": datetime.fromtimestamp(mtime_ts).strftime("%Y-%m-%d %H:%M"),
+                "mtime_ts": mtime_ts,
+                "age_days": round(age_days, 1),
+                "reason": reason,
+                "confidence": confidence,
+                "file_count": file_cnt,
+                "publisher": "",
+                "install_location": "",
+                "temp_protected_recent": False,
+                "action_type": "explorer",
+                "is_temp_folder": grp["is_temp"],
+                "cache_subpaths": [str(p) for p in grp["paths"]],
+            }
+        )
+
+    return suggestions, scanned_folders, skipped_reparse, skipped_inaccessible
+
+
+def _is_installer_candidate(path: Path, size_bytes: int, in_user_folder: bool) -> bool:
+    ext = path.suffix.lower()
+    if ext not in INSTALLER_EXTENSIONS:
+        return False
+    if ext in (".msi", ".msix", ".msixbundle", ".cab"):
+        return True
+    # For .exe files: suggest setup-named executables or executables >= 1 MB
+    name_lower = path.name.lower()
+    if any(tok in name_lower for tok in INSTALLER_HINT_TOKENS):
+        return True
+    return size_bytes >= (1 * 1024 * 1024 if in_user_folder else 5 * 1024 * 1024)
+
+
+def _scan_user_files_and_installers(
+    user_roots: list[tuple[str, Path, int, bool]],
+    protected_roots: list[Path],
+    now_ts: float,
+    large_file_min_bytes: int = DEFAULT_LARGE_FILE_MIN_BYTES,
+    archive_min_bytes: int = DEFAULT_ARCHIVE_MIN_BYTES,
+) -> tuple[list[dict[str, Any]], list[dict[str, str]], int, int, int]:
+    """Scan Downloads, Desktop, Videos, Documents, Temp read-only for installers & large/old files."""
+    items: list[dict[str, Any]] = []
+    scanned_folders: list[dict[str, str]] = []
+    seen_paths: set[str] = set()
+    skipped_reparse = 0
+    skipped_inaccessible = 0
+    temp_promoted_bytes = 0
+
+    for loc_label, root_dir, max_depth, is_temp_root in user_roots:
+        if (
+            not root_dir.exists()
+            or not _has_no_reparse_ancestors(root_dir)
+            or is_app_protected_path(root_dir, protected_roots)
+        ):
+            skipped_reparse += 1
+            continue
+
+        scanned_folders.append({"category": loc_label, "path": str(root_dir)})
+        stack: list[tuple[Path, int]] = [(root_dir, 0)]
         while stack:
-            current = stack.pop()
+            current, depth = stack.pop()
             try:
                 with os.scandir(current) as it:
                     for entry in it:
@@ -487,113 +710,433 @@ def scan_targets(
                         try:
                             if (
                                 is_reparse_or_symlink(entry_path)
-                                or is_forbidden_path(entry_path)
+                                or is_sensitive_browser_path(entry_path)
                                 or is_app_protected_path(entry_path, protected_roots)
                             ):
                                 skipped_reparse += 1
                                 continue
                             if entry.is_dir(follow_symlinks=False):
-                                stack.append(entry_path)
+                                if depth < max_depth and entry.name.lower() not in SKIP_WALK_DIR_NAMES:
+                                    stack.append((entry_path, depth + 1))
                                 continue
                             if not entry.is_file(follow_symlinks=False):
                                 continue
                             if is_shortcut_file(entry_path):
                                 skipped_reparse += 1
                                 continue
-
                             st = entry.stat(follow_symlinks=False)
                         except OSError:
                             skipped_inaccessible += 1
                             continue
 
-                        size_bytes = int(st.st_size)
+                        norm_key = str(entry_path).lower()
+                        if norm_key in seen_paths:
+                            continue
+
+                        sz = int(st.st_size)
                         mtime_ts = float(st.st_mtime)
                         ctime_ts = float(st.st_ctime)
-                        is_old_24h = ((now - mtime_ts) >= TEMP_MIN_AGE_SECONDS) and (
-                            (now - ctime_ts) >= TEMP_MIN_AGE_SECONDS
+                        ext = entry_path.suffix.lower()
+                        age_days = max(0.0, (now_ts - mtime_ts) / 86400.0)
+                        is_temp_recent = bool(
+                            is_temp_root
+                            and (
+                                (now_ts - mtime_ts) < TEMP_MIN_AGE_SECONDS
+                                or (now_ts - ctime_ts) < TEMP_MIN_AGE_SECONDS
+                            )
                         )
-                        total_files += 1
-                        total_bytes += size_bytes
-                        is_temp_recent = bool(target.category == "User Temp" and not is_old_24h)
-                        if is_temp_recent:
-                            protected_recent_files += 1
-                            protected_recent_bytes += size_bytes
-                        else:
-                            eligible_files += 1
-                            eligible_bytes += size_bytes
 
-                        cat_entry = category_map.setdefault(
-                            target.category, {"category": target.category, "count": 0, "bytes": 0}
-                        )
-                        cat_entry["count"] += 1
-                        cat_entry["bytes"] += size_bytes
+                        is_installer = _is_installer_candidate(entry_path, sz, in_user_folder=(not is_temp_root))
+                        is_archive = ext in ARCHIVE_AND_IMAGE_EXTENSIONS and sz >= archive_min_bytes
+                        is_large = sz >= large_file_min_bytes
+
+                        if not (is_installer or is_archive or is_large):
+                            continue
+
+                        seen_paths.add(norm_key)
+                        if is_temp_root:
+                            temp_promoted_bytes += sz
+
+                        if is_installer:
+                            category = "Installers"
+                            kind = "installer"
+                            if is_temp_recent:
+                                confidence = "Caution (<24h)"
+                                reason = f"Recent Temp installer ({_format_age_label(age_days)}) · Wait before deleting"
+                            else:
+                                confidence = "Review first"
+                                reason = f"Setup file in {loc_label} · {_format_age_label(age_days)}"
+                        else:
+                            category = "Large & Old Files"
+                            kind = "large_file"
+                            kind_word = "Disk image / archive" if is_archive else "Large file"
+                            if is_temp_recent:
+                                confidence = "Caution (<24h)"
+                                reason = f"{kind_word} in Temp (<24h created/modified)"
+                            elif age_days >= 90:
+                                confidence = "Review first"
+                                reason = f"{kind_word} in {loc_label} · Untouched {_format_age_label(age_days)}"
+                            else:
+                                confidence = "Review first"
+                                reason = f"{kind_word} in {loc_label} · {_format_age_label(age_days)}"
 
                         items.append(
                             {
-                                "id": _make_item_id(entry.path),
-                                "category": target.category,
-                                "path": entry.path,
-                                "size_bytes": size_bytes,
+                                "id": _make_item_id(kind, str(entry_path)),
+                                "kind": kind,
+                                "category": category,
+                                "name": entry_path.name,
+                                "subtitle": loc_label,
+                                "path": str(entry_path),
+                                "explorer_target": str(entry_path),
+                                "open_is_dir": False,
+                                "size_bytes": sz,
                                 "modified": datetime.fromtimestamp(mtime_ts).strftime("%Y-%m-%d %H:%M"),
                                 "mtime_ts": mtime_ts,
-                                "ctime_ts": ctime_ts,
-                                "older_than_24h": is_old_24h,
+                                "age_days": round(age_days, 1),
+                                "reason": reason,
+                                "confidence": confidence,
+                                "file_count": 1,
+                                "publisher": "",
+                                "install_location": "",
                                 "temp_protected_recent": is_temp_recent,
+                                "action_type": "explorer",
+                                "in_temp_root": is_temp_root,
                             }
                         )
             except OSError:
                 skipped_inaccessible += 1
 
-    items.sort(key=lambda x: x["size_bytes"], reverse=True)
-    cat_list = sorted(category_map.values(), key=lambda c: c["bytes"], reverse=True)
-    category_totals = [{"category": "All", "count": total_files, "bytes": total_bytes}, *cat_list]
+    return items, scanned_folders, skipped_reparse, skipped_inaccessible, temp_promoted_bytes
+
+
+def _parse_install_date(raw_date: str, now_ts: float) -> tuple[str, float, float]:
+    clean = (raw_date or "").strip()
+    if len(clean) == 8 and clean.isdigit():
+        try:
+            dt = datetime.strptime(clean, "%Y%m%d")
+            ts = dt.timestamp()
+            age_days = max(0.0, (now_ts - ts) / 86400.0)
+            return dt.strftime("%Y-%m-%d"), ts, round(age_days, 1)
+        except ValueError:
+            pass
+    return "Unknown", 0.0, 0.0
+
+
+def _validate_install_location(raw_loc: str) -> str:
+    txt = (raw_loc or "").strip().strip('"')
+    if not txt or ".." in txt or "\x00" in txt or "\n" in txt or "\r" in txt:
+        return ""
+    try:
+        p = Path(txt)
+        if p.exists() and p.is_dir():
+            return str(p)
+    except OSError:
+        pass
+    return ""
+
+
+def scan_installed_programs(now_ts: Optional[float] = None) -> list[dict[str, Any]]:
+    """Read installed Windows programs without admin rights from HKCU/HKLM Uninstall registry keys."""
+    now = time.time() if now_ts is None else now_ts
+    roots = [
+        (winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Uninstall"),
+        (winreg.HKEY_LOCAL_MACHINE, r"Software\Microsoft\Windows\CurrentVersion\Uninstall"),
+        (winreg.HKEY_LOCAL_MACHINE, r"Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"),
+    ]
+    programs: list[dict[str, Any]] = []
+    seen_keys: set[str] = set()
+
+    for hive, subkey_path in roots:
+        try:
+            with winreg.OpenKey(hive, subkey_path) as parent_key:
+                num_subkeys = winreg.QueryInfoKey(parent_key)[0]
+                for idx in range(num_subkeys):
+                    try:
+                        sub_name = winreg.EnumKey(parent_key, idx)
+                        with winreg.OpenKey(parent_key, sub_name) as app_key:
+                            def read_val(val_name: str, default: Any = "") -> Any:
+                                try:
+                                    v, _ = winreg.QueryValueEx(app_key, val_name)
+                                    return v
+                                except OSError:
+                                    return default
+
+                            if int(read_val("SystemComponent", 0) or 0) == 1:
+                                continue
+                            if str(read_val("ParentKeyName", "") or "").strip():
+                                continue
+                            display_name = str(read_val("DisplayName", "") or "").strip()
+                            if not display_name:
+                                continue
+
+                            version = str(read_val("DisplayVersion", "") or "").strip()
+                            publisher = str(read_val("Publisher", "") or "").strip()
+                            dedup = f"{display_name.lower()}|{version.lower()}"
+                            if dedup in seen_keys:
+                                continue
+                            seen_keys.add(dedup)
+
+                            est_kb = int(read_val("EstimatedSize", 0) or 0)
+                            size_bytes = max(0, est_kb) * 1024
+                            install_date_str, mtime_ts, age_days = _parse_install_date(
+                                str(read_val("InstallDate", "") or ""),
+                                now,
+                            )
+                            install_loc = _validate_install_location(str(read_val("InstallLocation", "") or ""))
+                            display_path = install_loc or (publisher if publisher else "Windows Apps & Features")
+                            pub_part = f"{publisher} · " if publisher else ""
+                            ver_part = f"v{version} · " if version else ""
+                            size_note = "Reported size" if size_bytes > 0 else "Size not reported by Windows"
+
+                            programs.append(
+                                {
+                                    "id": _make_item_id("app", f"{sub_name}:{dedup}"),
+                                    "kind": "program",
+                                    "category": "Installed Programs",
+                                    "name": display_name,
+                                    "subtitle": publisher or "Installed app",
+                                    "path": display_path,
+                                    "explorer_target": install_loc,
+                                    "open_is_dir": True,
+                                    "size_bytes": size_bytes,
+                                    "modified": install_date_str,
+                                    "mtime_ts": mtime_ts,
+                                    "age_days": age_days,
+                                    "reason": f"{pub_part}{ver_part}{size_note}",
+                                    "confidence": "Program",
+                                    "file_count": 1,
+                                    "publisher": publisher,
+                                    "version": version,
+                                    "install_location": install_loc,
+                                    "temp_protected_recent": False,
+                                    "action_type": "apps_settings",
+                                }
+                            )
+                    except (OSError, ValueError, TypeError):
+                        continue
+        except OSError:
+            continue
+
+    programs.sort(key=lambda p: (p["size_bytes"], p["name"].lower()), reverse=True)
+    return programs
+
+
+def run_storage_advisor_scan(
+    *,
+    local_app_data: Optional[Path] = None,
+    user_profile: Optional[Path] = None,
+    temp_dir: Optional[Path] = None,
+    large_file_min_bytes: int = DEFAULT_LARGE_FILE_MIN_BYTES,
+    archive_min_bytes: int = DEFAULT_ARCHIVE_MIN_BYTES,
+    dev_cache_min_bytes: int = DEFAULT_DEV_CACHE_MIN_BYTES,
+    programs_fn: Optional[Callable[[], list[dict[str, Any]]]] = None,
+    recycle_bin_fn: Optional[Callable[[], dict[str, Any]]] = None,
+    now_ts: Optional[float] = None,
+    log_path: Optional[Path] = None,
+) -> dict[str, Any]:
+    """Perform a fast, read-only multi-source Storage Advisor scan."""
+    t0 = time.perf_counter()
+    now = time.time() if now_ts is None else now_ts
+    lad = _resolve_local_appdata(local_app_data)
+    home = _resolve_user_profile(user_profile)
+    resolved_temp = temp_dir if temp_dir is not None else (lad / "Temp")
+    protected_roots = get_protected_app_roots()
+
+    user_roots = [
+        ("Downloads", home / "Downloads", 3, False),
+        ("Desktop", home / "Desktop", 2, False),
+        ("Videos", home / "Videos", 3, False),
+        ("Documents", home / "Documents", 3, False),
+        ("User Temp", resolved_temp, 3, True),
+    ]
+
+    file_items, file_folders, rep_a, inacc_a, temp_promoted_bytes = _scan_user_files_and_installers(
+        user_roots,
+        protected_roots=protected_roots,
+        now_ts=now,
+        large_file_min_bytes=large_file_min_bytes,
+        archive_min_bytes=archive_min_bytes,
+    )
+
+    cache_targets = build_cache_folder_targets(
+        local_app_data=lad,
+        temp_dir=resolved_temp,
+        user_profile=home,
+    )
+    cache_items, cache_folders, rep_b, inacc_b = _scan_grouped_caches(
+        cache_targets,
+        protected_roots=protected_roots,
+        now_ts=now,
+        temp_dir=resolved_temp,
+        dev_cache_min_bytes=dev_cache_min_bytes,
+    )
+
+    programs = (
+        programs_fn() if programs_fn is not None else scan_installed_programs(now_ts=now)
+    )
+    rbin = recycle_bin_fn() if recycle_bin_fn is not None else query_recycle_bin_summary()
+
+    all_items = [*file_items, *cache_items, *programs]
+    all_items.sort(key=lambda x: x["size_bytes"], reverse=True)
+
+    # Deduplicate scanned folder display
+    folder_seen: set[str] = set()
+    scanned_folders: list[dict[str, str]] = []
+    for f in [*file_folders, *cache_folders]:
+        fk = f"{f['category']}:{f['path'].lower()}"
+        if fk not in folder_seen:
+            folder_seen.add(fk)
+            scanned_folders.append(f)
+
+    summary = compute_advisor_summary(
+        all_items,
+        recycle_bin=rbin,
+        temp_promoted_bytes=temp_promoted_bytes,
+    )
+
+    duration_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+    append_cleaner_log(
+        "ADVISOR_SCAN",
+        (
+            f"items={len(all_items)}, potential={_format_size_human(summary['reclaimable_total_bytes'])}, "
+            f"programs={summary['programs_count']}, recycle_bin={_format_size_human(rbin['recycle_bin_size_bytes'])}, "
+            f"ms={duration_ms}"
+        ),
+        log_path=log_path,
+    )
 
     return {
-        "items": items,
-        "total_files": total_files,
-        "total_bytes": total_bytes,
-        "eligible_total": eligible_files,
-        "eligible_bytes": eligible_bytes,
-        "protected_recent_total": protected_recent_files,
-        "protected_recent_bytes": protected_recent_bytes,
-        "category_totals": category_totals,
+        "mode": "Storage Advisor Ready (Read-Only)",
+        "sandbox_mode": False,
+        "scanned": True,
+        "scan_duration_ms": duration_ms,
+        "running_browsers": detect_running_browsers(),
+        "running_installers": detect_running_installers(),
+        "items": all_items,
         "scanned_folders": scanned_folders,
-        "skipped_reparse": skipped_reparse,
-        "skipped_inaccessible": skipped_inaccessible,
+        "skipped_reparse": rep_a + rep_b,
+        "skipped_inaccessible": inacc_a + inacc_b,
+        "temp_promoted_bytes": temp_promoted_bytes,
+        "recycle_bin": rbin,
+        "summary": summary,
     }
 
 
-def filter_cleaner_items(
+def compute_advisor_summary(
     items: list[dict[str, Any]],
+    recycle_bin: Optional[dict[str, Any]] = None,
+    temp_promoted_bytes: int = 0,
+) -> dict[str, Any]:
+    """Compute per-category totals and deduplicated reclaimable space across advisor items."""
+    cat_map: dict[str, dict[str, Any]] = {
+        cat: {"category": cat, "count": 0, "bytes": 0}
+        for cat in ADVISOR_CATEGORIES
+        if cat != "All"
+    }
+    installers_bytes = 0
+    large_files_bytes = 0
+    caches_bytes = 0
+    programs_bytes = 0
+
+    for it in items:
+        cat = str(it.get("category") or "Other")
+        sz = int(it.get("size_bytes") or 0)
+        entry = cat_map.setdefault(cat, {"category": cat, "count": 0, "bytes": 0})
+        entry["count"] += 1
+        entry["bytes"] += sz
+        if cat == "Installers":
+            installers_bytes += sz
+        elif cat == "Large & Old Files":
+            large_files_bytes += sz
+        elif cat == "Caches & Temp":
+            caches_bytes += sz
+        elif cat == "Installed Programs":
+            programs_bytes += sz
+
+    rbin_bytes = int((recycle_bin or {}).get("recycle_bin_size_bytes") or 0)
+    rbin_count = int((recycle_bin or {}).get("recycle_bin_count") or 0)
+
+    # Avoid double-counting Temp files shown individually as Installers/Large Files and also inside User Temp Folder
+    has_temp_folder = any(it.get("is_temp_folder") for it in items)
+    overlap = max(0, int(temp_promoted_bytes)) if has_temp_folder else 0
+    files_and_caches_bytes = max(0, installers_bytes + large_files_bytes + caches_bytes - overlap)
+    reclaimable_total_bytes = files_and_caches_bytes + rbin_bytes
+
+    category_totals = [
+        {"category": "All", "count": len(items), "bytes": sum(it["size_bytes"] for it in items)},
+        *[cat_map[c] for c in ADVISOR_CATEGORIES if c != "All" and c in cat_map],
+    ]
+
+    return {
+        "total_items": len(items),
+        "installers_count": cat_map["Installers"]["count"],
+        "installers_bytes": installers_bytes,
+        "large_files_count": cat_map["Large & Old Files"]["count"],
+        "large_files_bytes": large_files_bytes,
+        "caches_count": cat_map["Caches & Temp"]["count"],
+        "caches_bytes": caches_bytes,
+        "programs_count": cat_map["Installed Programs"]["count"],
+        "programs_bytes": programs_bytes,
+        "recycle_bin_count": rbin_count,
+        "recycle_bin_bytes": rbin_bytes,
+        "files_and_caches_bytes": files_and_caches_bytes,
+        "reclaimable_total_bytes": reclaimable_total_bytes,
+        "category_totals": category_totals,
+    }
+
+
+def query_advisor_items(
+    items: list[dict[str, Any]],
+    *,
     category: str = "All",
-    older_than_24h: bool = False,
-) -> list[dict[str, Any]]:
-    """Filter scanned items by category and >24h age toggle."""
-    filtered = items
-    if category and category != "All":
-        filtered = [it for it in filtered if it["category"] == category]
-    if older_than_24h:
-        filtered = [it for it in filtered if it["older_than_24h"]]
-    return filtered
-
-
-def paginate_items(
-    items: list[dict[str, Any]],
+    search: str = "",
+    min_age_days: float = 0,
+    min_size_mb: float = 0,
+    sort_by: str = "size_desc",
+    dismissed_ids: Optional[set[str]] = None,
     page: int = 1,
     page_size: int = DEFAULT_PAGE_SIZE,
-    category: str = "All",
-    older_than_24h: bool = False,
 ) -> dict[str, Any]:
-    """Filter scanned items by category/age and return a single page for review."""
-    filtered = filter_cleaner_items(items, category=category, older_than_24h=older_than_24h)
+    """Filter, sort, and paginate advisor suggestions for instant interactive UI updates."""
+    dismissed = dismissed_ids or set()
+    active_items = [it for it in items if it.get("id") not in dismissed]
 
-    total_matching = len(filtered)
-    total_matching_bytes = sum(it["size_bytes"] for it in filtered)
-    eligible_matching_count = sum(1 for it in filtered if not it.get("temp_protected_recent"))
-    eligible_matching_bytes = sum(
-        it["size_bytes"] for it in filtered if not it.get("temp_protected_recent")
-    )
-    protected_matching_count = total_matching - eligible_matching_count
+    filtered = active_items
+    if category and category != "All":
+        filtered = [it for it in filtered if it.get("category") == category]
+
+    q = (search or "").strip().lower()
+    if q:
+        filtered = [
+            it
+            for it in filtered
+            if q in str(it.get("name") or "").lower()
+            or q in str(it.get("path") or "").lower()
+            or q in str(it.get("reason") or "").lower()
+            or q in str(it.get("publisher") or "").lower()
+        ]
+
+    min_age = float(min_age_days or 0)
+    if min_age > 0:
+        filtered = [it for it in filtered if float(it.get("age_days") or 0) >= min_age]
+
+    min_bytes = int(float(min_size_mb or 0) * 1024 * 1024)
+    if min_bytes > 0:
+        filtered = [it for it in filtered if int(it.get("size_bytes") or 0) >= min_bytes]
+
+    sorted_items = list(filtered)
+    if sort_by == "age_desc":
+        sorted_items.sort(key=lambda x: (float(x.get("age_days") or 0), int(x.get("size_bytes") or 0)), reverse=True)
+    elif sort_by == "age_asc":
+        sorted_items.sort(key=lambda x: (float(x.get("age_days") or 0), -int(x.get("size_bytes") or 0)))
+    elif sort_by == "name_asc":
+        sorted_items.sort(key=lambda x: str(x.get("name") or "").lower())
+    else:
+        sorted_items.sort(key=lambda x: int(x.get("size_bytes") or 0), reverse=True)
+
+    total_matching = len(sorted_items)
+    total_matching_bytes = sum(int(it.get("size_bytes") or 0) for it in sorted_items)
     safe_page_size = max(1, int(page_size))
     total_pages = max(1, math.ceil(total_matching / safe_page_size))
     safe_page = min(max(1, int(page)), total_pages)
@@ -601,973 +1144,229 @@ def paginate_items(
     end = start + safe_page_size
 
     return {
-        "items": filtered[start:end],
+        "items": sorted_items[start:end],
         "page": safe_page,
         "page_size": safe_page_size,
         "total_pages": total_pages,
         "total_matching": total_matching,
         "total_matching_bytes": total_matching_bytes,
-        "eligible_matching_count": eligible_matching_count,
-        "eligible_matching_bytes": eligible_matching_bytes,
-        "protected_matching_count": protected_matching_count,
+        "dismissed_count": len(items) - len(active_items),
     }
 
 
-def _clean_bidi_marks(text: str) -> str:
-    return text.replace("\u200e", "").replace("\u200f", "").strip()
-
-
-def list_recycle_bin() -> dict[str, Any]:
-    """Read Recycle Bin items and totals read-only via Windows Shell without modifying anything."""
-    total_count = 0
-    total_size_bytes = 0
-    try:
-        info = SHQUERYRBINFO()
-        info.cbSize = ctypes.sizeof(SHQUERYRBINFO)
-        if shell32.SHQueryRecycleBinW(None, ctypes.byref(info)) == 0:
-            total_count = max(0, int(info.i64NumItems))
-            total_size_bytes = max(0, int(info.i64Size))
-    except Exception:
-        pass
-
-    ps_script = (
-        "$s = New-Object -ComObject Shell.Application; "
-        "$rb = $s.NameSpace(10); "
-        "$out = @(); "
-        "if ($rb) { "
-        "  foreach ($it in @($rb.Items()) | Select-Object -First 250) { "
-        "    $orig = $rb.GetDetailsOf($it, 1); "
-        "    $delDate = $rb.GetDetailsOf($it, 2); "
-        "    $sz = 0; try { $sz = [int64]$it.Size } catch {}; "
-        "    $fullOrig = if ($orig) { Join-Path $orig $it.Name } else { $it.Name }; "
-        "    $out += [PSCustomObject]@{ name = $it.Name; original_path = $fullOrig; size_bytes = $sz; deleted_at = $delDate } "
-        "  } "
-        "} "
-        "$out | ConvertTo-Json -Compress"
-    )
-    bin_items: list[dict[str, Any]] = []
-    try:
-        proc = subprocess.run(
-            ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_script],
-            capture_output=True,
-            text=True,
-            timeout=5,
-            creationflags=CREATE_NO_WINDOW,
-        )
-        if proc.returncode == 0 and proc.stdout.strip():
-            raw = json.loads(proc.stdout.strip())
-            rows = raw if isinstance(raw, list) else [raw]
-            for row in rows:
-                if not isinstance(row, dict):
-                    continue
-                bin_items.append(
-                    {
-                        "name": str(row.get("name") or "Unknown"),
-                        "original_path": str(row.get("original_path") or ""),
-                        "size_bytes": max(0, int(row.get("size_bytes") or 0)),
-                        "deleted_at": _clean_bidi_marks(str(row.get("deleted_at") or "")),
-                    }
-                )
-    except Exception:
-        pass
-
-    if total_count == 0 and bin_items:
-        total_count = len(bin_items)
-    if total_size_bytes == 0 and bin_items:
-        total_size_bytes = sum(i["size_bytes"] for i in bin_items)
-
-    return {
-        "recycle_bin_count": total_count,
-        "recycle_bin_size_bytes": total_size_bytes,
-        "recycle_bin_size_mb": round(total_size_bytes / (1024 * 1024), 1),
-        "recycle_bin_items": bin_items,
-    }
-
-
-class _COMGUID(ctypes.Structure):
-    _fields_ = [
-        ("Data1", wintypes.DWORD),
-        ("Data2", wintypes.WORD),
-        ("Data3", wintypes.WORD),
-        ("Data4", ctypes.c_ubyte * 8),
-    ]
-
-
-def _guid_from_str(guid_str: str) -> _COMGUID:
-    g = _COMGUID()
-    hr = ole32.IIDFromString(guid_str, ctypes.byref(g))
-    if hr != 0:
-        raise OSError(f"IIDFromString failed for {guid_str}: 0x{hr & 0xFFFFFFFF:08X}")
-    return g
-
-
-_CLSID_FILE_OPERATION = _guid_from_str("{3AD05575-8857-4850-9277-11B85BDB8E09}")
-_IID_IFILE_OPERATION = _guid_from_str("{947AAB5F-0A5C-4C13-B4D6-4BF7836FC9F8}")
-_IID_ISHELL_ITEM = _guid_from_str("{43826D1E-E718-42EE-BC55-A1E261C37BFE}")
-_IID_IFILE_OP_PROGRESS_SINK = _guid_from_str("{04B0F1A7-9490-44BC-96E1-429623125292}")
-_IID_IUNKNOWN = _guid_from_str("{00000000-0000-0000-C000-000000000046}")
-
-_HRESULT = ctypes.c_long
-_VOIDP = ctypes.c_void_p
-_CB_QI = ctypes.WINFUNCTYPE(_HRESULT, _VOIDP, ctypes.POINTER(_COMGUID), ctypes.POINTER(_VOIDP))
-_CB_ADDREF = ctypes.WINFUNCTYPE(wintypes.ULONG, _VOIDP)
-_CB_RELEASE = ctypes.WINFUNCTYPE(wintypes.ULONG, _VOIDP)
-_CB_VOID = ctypes.WINFUNCTYPE(_HRESULT, _VOIDP)
-_CB_HR = ctypes.WINFUNCTYPE(_HRESULT, _VOIDP, _HRESULT)
-_CB_PRENAME = ctypes.WINFUNCTYPE(_HRESULT, _VOIDP, wintypes.DWORD, _VOIDP, wintypes.LPCWSTR)
-_CB_POSTRENAME = ctypes.WINFUNCTYPE(_HRESULT, _VOIDP, wintypes.DWORD, _VOIDP, wintypes.LPCWSTR, _HRESULT, _VOIDP)
-_CB_PREMOVE = ctypes.WINFUNCTYPE(_HRESULT, _VOIDP, wintypes.DWORD, _VOIDP, _VOIDP, wintypes.LPCWSTR)
-_CB_POSTMOVE = ctypes.WINFUNCTYPE(_HRESULT, _VOIDP, wintypes.DWORD, _VOIDP, _VOIDP, wintypes.LPCWSTR, _HRESULT, _VOIDP)
-_CB_PRECOPY = ctypes.WINFUNCTYPE(_HRESULT, _VOIDP, wintypes.DWORD, _VOIDP, _VOIDP, wintypes.LPCWSTR)
-_CB_POSTCOPY = ctypes.WINFUNCTYPE(_HRESULT, _VOIDP, wintypes.DWORD, _VOIDP, _VOIDP, wintypes.LPCWSTR, _HRESULT, _VOIDP)
-_CB_PREDELETE = ctypes.WINFUNCTYPE(_HRESULT, _VOIDP, wintypes.DWORD, _VOIDP)
-_CB_POSTDELETE = ctypes.WINFUNCTYPE(_HRESULT, _VOIDP, wintypes.DWORD, _VOIDP, _HRESULT, _VOIDP)
-_CB_PRENEW = ctypes.WINFUNCTYPE(_HRESULT, _VOIDP, wintypes.DWORD, _VOIDP, wintypes.LPCWSTR)
-_CB_POSTNEW = ctypes.WINFUNCTYPE(
-    _HRESULT, _VOIDP, wintypes.DWORD, _VOIDP, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD, _HRESULT, _VOIDP
-)
-_CB_PROGRESS = ctypes.WINFUNCTYPE(_HRESULT, _VOIDP, wintypes.UINT, wintypes.UINT)
-
-
-class _SinkVtbl(ctypes.Structure):
-    _fields_ = [
-        ("QueryInterface", _CB_QI),
-        ("AddRef", _CB_ADDREF),
-        ("Release", _CB_RELEASE),
-        ("StartOperations", _CB_VOID),
-        ("FinishOperations", _CB_HR),
-        ("PreRenameItem", _CB_PRENAME),
-        ("PostRenameItem", _CB_POSTRENAME),
-        ("PreMoveItem", _CB_PREMOVE),
-        ("PostMoveItem", _CB_POSTMOVE),
-        ("PreCopyItem", _CB_PRECOPY),
-        ("PostCopyItem", _CB_POSTCOPY),
-        ("PreDeleteItem", _CB_PREDELETE),
-        ("PostDeleteItem", _CB_POSTDELETE),
-        ("PreNewItem", _CB_PRENEW),
-        ("PostNewItem", _CB_POSTNEW),
-        ("UpdateProgress", _CB_PROGRESS),
-        ("ResetTimer", _CB_VOID),
-        ("PauseTimer", _CB_VOID),
-        ("ResumeTimer", _CB_VOID),
-    ]
-
-
-class _SinkObj(ctypes.Structure):
-    _fields_ = [("lpVtbl", ctypes.POINTER(_SinkVtbl))]
-
-
-def _vtable_call(ptr: int, slot: int, restype: Any, *argtypes: Any) -> Any:
-    vtbl_ptr = ctypes.cast(ptr, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p)))[0]
-    fn_addr = vtbl_ptr[slot]
-    return ctypes.WINFUNCTYPE(restype, _VOIDP, *argtypes)(fn_addr)
-
-
-def evaluate_pre_delete_flags(dw_flags: int) -> tuple[int, Optional[str]]:
-    """Return S_OK iff TSF_DELETE_RECYCLE_IF_POSSIBLE is set; otherwise E_ABORT."""
-    if dw_flags & TSF_DELETE_RECYCLE_IF_POSSIBLE:
-        return S_OK, None
-    return E_ABORT, f"PreDeleteItem aborted: TSF_DELETE_RECYCLE_IF_POSSIBLE not set (flags=0x{dw_flags:X})"
-
-
-def _format_size_human(num_bytes: int) -> str:
-    if num_bytes < 1024:
-        return f"{num_bytes} B"
-    kb = num_bytes / 1024.0
-    if kb < 1024:
-        return f"{kb:.1f} KB"
-    mb = kb / 1024.0
-    if mb < 1024:
-        return f"{mb:.1f} MB"
-    return f"{mb / 1024.0:.2f} GB"
-
-
-def _resolve_mount_root(path: Path) -> str:
-    resolved = os.path.abspath(str(path))
-    mount_buf = ctypes.create_unicode_buffer(261)
-    if kernel32.GetVolumePathNameW(resolved, mount_buf, len(mount_buf)) and mount_buf.value:
-        return mount_buf.value
-    drive, _ = os.path.splitdrive(resolved)
-    return (drive + "\\") if drive else ""
-
-
-def query_recycle_bin_drive_info(path: Path) -> dict[str, Any]:
-    """Read Recycle Bin enabled status, max capacity, and used bytes for path's drive."""
-    try:
-        mount_root = _resolve_mount_root(path)
-    except OSError as exc:
-        return {
-            "mount_root": "",
-            "enabled": False,
-            "max_capacity_bytes": None,
-            "used_bytes": 0,
-            "free_capacity_bytes": 0,
-            "error": f"Cannot resolve drive for {path}: {exc}",
-        }
-
-    if not mount_root:
-        return {
-            "mount_root": "",
-            "enabled": False,
-            "max_capacity_bytes": None,
-            "used_bytes": 0,
-            "free_capacity_bytes": 0,
-            "error": f"Cannot determine volume mount point for {path}",
-        }
-
-    if kernel32.GetDriveTypeW(mount_root) != DRIVE_FIXED:
-        return {
-            "mount_root": mount_root,
-            "enabled": False,
-            "max_capacity_bytes": None,
-            "used_bytes": 0,
-            "free_capacity_bytes": 0,
-            "error": f"Recycle Bin unavailable on non-fixed drive ({mount_root})",
-        }
-
-    vol_buf = ctypes.create_unicode_buffer(128)
-    if not kernel32.GetVolumeNameForVolumeMountPointW(mount_root, vol_buf, len(vol_buf)):
-        return {
-            "mount_root": mount_root,
-            "enabled": False,
-            "max_capacity_bytes": None,
-            "used_bytes": 0,
-            "free_capacity_bytes": 0,
-            "error": f"Cannot resolve volume GUID for {mount_root}",
-        }
-
-    vol_name = vol_buf.value.strip()
-    start = vol_name.find("{")
-    end = vol_name.find("}")
-    if start < 0 or end <= start:
-        return {
-            "mount_root": mount_root,
-            "enabled": False,
-            "max_capacity_bytes": None,
-            "used_bytes": 0,
-            "free_capacity_bytes": 0,
-            "error": f"Invalid volume GUID for {mount_root}",
-        }
-    guid_key = vol_name[start : end + 1]
-    reg_path = rf"Software\Microsoft\Windows\CurrentVersion\Explorer\BitBucket\Volume\{guid_key}"
-
-    max_capacity_bytes: Optional[int] = None
-    try:
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, reg_path) as key:
-            nuke, _ = winreg.QueryValueEx(key, "NukeOnDelete")
-            if int(nuke) != 0:
-                return {
-                    "mount_root": mount_root,
-                    "enabled": False,
-                    "max_capacity_bytes": 0,
-                    "used_bytes": 0,
-                    "free_capacity_bytes": 0,
-                    "error": f"Recycle Bin disabled for drive {mount_root} (NukeOnDelete={nuke})",
-                }
-            try:
-                max_cap_mb, _ = winreg.QueryValueEx(key, "MaxCapacity")
-                max_capacity_bytes = max(0, int(max_cap_mb)) * 1024 * 1024
-            except OSError:
-                max_capacity_bytes = None
-    except OSError:
-        return {
-            "mount_root": mount_root,
-            "enabled": False,
-            "max_capacity_bytes": None,
-            "used_bytes": 0,
-            "free_capacity_bytes": 0,
-            "error": f"Recycle Bin settings unavailable for drive {mount_root}",
-        }
-
-    used_bytes = 0
-    try:
-        info = SHQUERYRBINFO()
-        info.cbSize = ctypes.sizeof(SHQUERYRBINFO)
-        if shell32.SHQueryRecycleBinW(mount_root, ctypes.byref(info)) == 0:
-            used_bytes = max(0, int(info.i64Size))
-    except Exception:
-        used_bytes = 0
-
-    free_capacity_bytes = (
-        max(0, max_capacity_bytes - used_bytes) if max_capacity_bytes is not None else None
-    )
-    return {
-        "mount_root": mount_root,
-        "enabled": True,
-        "max_capacity_bytes": max_capacity_bytes,
-        "used_bytes": used_bytes,
-        "free_capacity_bytes": free_capacity_bytes,
-        "error": None,
-    }
-
-
-def check_recycle_bin_batch_capacity(
-    selected_items: list[dict[str, Any]],
-    bin_info_fn: Optional[Callable[[Path], dict[str, Any]]] = None,
-) -> tuple[bool, Optional[str], dict[str, Any]]:
-    """Verify total selected bytes per drive fit inside each drive's Recycle Bin capacity."""
-    if not selected_items:
-        return True, None, {}
-    info_reader = bin_info_fn or query_recycle_bin_drive_info
-
-    per_drive_bytes: dict[str, int] = {}
-    sample_by_drive: dict[str, Path] = {}
-    for item in selected_items:
-        raw_p = str(item.get("path") or "")
-        if not raw_p:
-            continue
-        p = Path(raw_p)
-        drive, _ = os.path.splitdrive(os.path.abspath(raw_p))
-        key = (drive.upper() + "\\") if drive else "DEFAULT"
-        per_drive_bytes[key] = per_drive_bytes.get(key, 0) + max(0, int(item.get("size_bytes", 0)))
-        if key not in sample_by_drive:
-            sample_by_drive[key] = p
-
-    drive_reports: dict[str, Any] = {}
-    for key, needed_bytes in per_drive_bytes.items():
-        info = info_reader(sample_by_drive[key])
-        drive_reports[key] = {**info, "needed_bytes": needed_bytes}
-        if not info.get("enabled"):
-            return False, str(info.get("error") or f"Recycle Bin disabled for drive {key}"), drive_reports
-        max_cap = info.get("max_capacity_bytes")
-        used = int(info.get("used_bytes") or 0)
-        if max_cap is not None and (max_cap <= 0 or (used + needed_bytes) > max_cap):
-            remaining = max(0, max_cap - used)
-            mount = info.get("mount_root") or key
-            msg = (
-                f"Recycle Bin on {mount} does not have enough capacity: "
-                f"selection needs {_format_size_human(needed_bytes)}, "
-                f"{_format_size_human(used)} is already in the bin, "
-                f"and Recycle Bin capacity is {_format_size_human(max_cap)} "
-                f"({_format_size_human(remaining)} free). Empty the Recycle Bin in Windows or select fewer files."
-            )
-            return False, msg, drive_reports
-
-    return True, None, drive_reports
-
-
-def check_recycle_bin_enabled_for_path(
-    path: Path, size_bytes: int = 0
-) -> tuple[bool, Optional[str]]:
-    """Verify the target volume is a fixed drive with Recycle Bin enabled and sufficient capacity."""
-    info = query_recycle_bin_drive_info(path)
-    if not info["enabled"]:
-        return False, info["error"]
-    max_cap = info.get("max_capacity_bytes")
-    if max_cap is not None and max_cap > 0 and size_bytes > max_cap:
-        max_cap_mb = int(max_cap // (1024 * 1024))
-        return False, f"File exceeds Recycle Bin max size ({max_cap_mb} MB) on {info['mount_root']}"
-    return True, None
-
-
-def move_to_recycle_bin_strict(
-    file_path: str,
-    size_bytes: int = 0,
-    bin_policy_fn: Optional[Callable[[Path, int], tuple[bool, Optional[str]]]] = None,
-    force_abort_after_flag_check: bool = False,
-) -> dict[str, Any]:
-    """Move a file strictly to Recycle Bin via COM IFileOperation + PreDeleteItem sink; never permanent delete."""
-    target_path = Path(file_path)
-    policy_checker = bin_policy_fn or check_recycle_bin_enabled_for_path
-    ok_bin, bin_err = policy_checker(target_path, int(size_bytes))
-    if not ok_bin:
-        raise PermissionError(bin_err or "Recycle Bin disabled for drive")
-
-    sink_state: dict[str, Any] = {"called": False, "flags": [], "abort_reason": None}
-
-    def on_qi(this: int, riid_ptr: Any, ppv_ptr: Any) -> int:
-        riid = bytes(riid_ptr.contents)
-        if riid == bytes(_IID_IUNKNOWN) or riid == bytes(_IID_IFILE_OP_PROGRESS_SINK):
-            ppv_ptr[0] = this
-            return S_OK
-        ppv_ptr[0] = 0
-        return E_NOINTERFACE
-
-    def on_pre_delete(_this: int, dw_flags: int, _psi_item: int) -> int:
-        sink_state["called"] = True
-        sink_state["flags"].append(int(dw_flags))
-        hr, reason = evaluate_pre_delete_flags(int(dw_flags))
-        if hr != S_OK:
-            sink_state["abort_reason"] = reason
-            return hr
-        if force_abort_after_flag_check:
-            sink_state["abort_reason"] = "Probe abort after verifying TSF_DELETE_RECYCLE_IF_POSSIBLE"
-            return E_ABORT
-        return S_OK
-
-    vtbl = _SinkVtbl(
-        QueryInterface=_CB_QI(on_qi),
-        AddRef=_CB_ADDREF(lambda _this: 1),
-        Release=_CB_RELEASE(lambda _this: 1),
-        StartOperations=_CB_VOID(lambda _this: S_OK),
-        FinishOperations=_CB_HR(lambda _this, _hr: S_OK),
-        PreRenameItem=_CB_PRENAME(lambda *_a: S_OK),
-        PostRenameItem=_CB_POSTRENAME(lambda *_a: S_OK),
-        PreMoveItem=_CB_PREMOVE(lambda *_a: S_OK),
-        PostMoveItem=_CB_POSTMOVE(lambda *_a: S_OK),
-        PreCopyItem=_CB_PRECOPY(lambda *_a: S_OK),
-        PostCopyItem=_CB_POSTCOPY(lambda *_a: S_OK),
-        PreDeleteItem=_CB_PREDELETE(on_pre_delete),
-        PostDeleteItem=_CB_POSTDELETE(lambda *_a: S_OK),
-        PreNewItem=_CB_PRENEW(lambda *_a: S_OK),
-        PostNewItem=_CB_POSTNEW(lambda *_a: S_OK),
-        UpdateProgress=_CB_PROGRESS(lambda *_a: S_OK),
-        ResetTimer=_CB_VOID(lambda _this: S_OK),
-        PauseTimer=_CB_VOID(lambda _this: S_OK),
-        ResumeTimer=_CB_VOID(lambda _this: S_OK),
-    )
-    sink_obj = _SinkObj(ctypes.pointer(vtbl))
-
-    shell32.SHCreateItemFromParsingName.argtypes = [
-        wintypes.LPCWSTR,
-        _VOIDP,
-        ctypes.POINTER(_COMGUID),
-        ctypes.POINTER(_VOIDP),
-    ]
-    shell32.SHCreateItemFromParsingName.restype = _HRESULT
-
-    hr_co = ole32.CoInitializeEx(None, COINIT_APARTMENTTHREADED)
-    fileop = ctypes.c_void_p()
-    shell_item = ctypes.c_void_p()
-    try:
-        hr = ole32.CoCreateInstance(
-            ctypes.byref(_CLSID_FILE_OPERATION),
-            None,
-            CLSCTX_INPROC_SERVER | CLSCTX_LOCAL_SERVER,
-            ctypes.byref(_IID_IFILE_OPERATION),
-            ctypes.byref(fileop),
-        )
-        if hr != 0 or not fileop.value:
-            raise OSError(f"CoCreateInstance(FileOperation) failed: 0x{hr & 0xFFFFFFFF:08X}")
-
-        op_flags = (
-            FOF_NOCONFIRMATION
-            | FOF_NOERRORUI
-            | FOF_SILENT
-            | FOF_ALLOWUNDO
-            | FOFX_EARLYFAILURE
-            | FOFX_RECYCLEONDELETE
-            | FOFX_ADDUNDORECORD
-        )
-        hr = _vtable_call(fileop.value, 5, _HRESULT, wintypes.DWORD)(fileop.value, op_flags)
-        if hr != 0:
-            raise OSError(f"IFileOperation.SetOperationFlags failed: 0x{hr & 0xFFFFFFFF:08X}")
-
-        parse_path = os.path.abspath(str(target_path))
-        hr = shell32.SHCreateItemFromParsingName(
-            parse_path,
-            None,
-            ctypes.byref(_IID_ISHELL_ITEM),
-            ctypes.byref(shell_item),
-        )
-        if hr != 0 or not shell_item.value:
-            raise OSError(f"SHCreateItemFromParsingName failed: 0x{hr & 0xFFFFFFFF:08X}")
-
-        hr = _vtable_call(fileop.value, 18, _HRESULT, _VOIDP, _VOIDP)(
-            fileop.value, shell_item.value, ctypes.byref(sink_obj)
-        )
-        if hr != 0:
-            raise OSError(f"IFileOperation.DeleteItem failed: 0x{hr & 0xFFFFFFFF:08X}")
-
-        hr_perf = _vtable_call(fileop.value, 21, _HRESULT)(fileop.value)
-        aborted = wintypes.BOOL(0)
-        _vtable_call(fileop.value, 22, _HRESULT, ctypes.POINTER(wintypes.BOOL))(
-            fileop.value, ctypes.byref(aborted)
-        )
-
-        if sink_state["abort_reason"]:
-            raise PermissionError(sink_state["abort_reason"])
-        if not sink_state["called"]:
-            raise PermissionError("IFileOperation aborted: PreDeleteItem sink was not invoked")
-        if hr_perf != 0 or aborted.value:
-            raise OSError(f"IFileOperation failed/aborted (hr=0x{hr_perf & 0xFFFFFFFF:08X})")
-
-        return sink_state
-    finally:
-        if shell_item.value:
-            _vtable_call(shell_item.value, 2, wintypes.ULONG)(shell_item.value)
-        if fileop.value:
-            _vtable_call(fileop.value, 2, wintypes.ULONG)(fileop.value)
-        if hr_co in (0, 1):
-            ole32.CoUninitialize()
-
-
-def _is_within_approved_roots(
-    path: Path, resolved_roots: list[Path]
-) -> tuple[bool, Optional[str]]:
-    """Verify path and EVERY parent folder up to drive root have no junctions/reparse points."""
-    if ".." in path.parts:
-        return False, "Path traversal ('..') blocked"
-    if is_app_protected_path(path):
-        return False, "Protected app path"
-    if not resolved_roots:
-        return False, "No approved folders provided"
-
-    try:
-        resolved_file = path.resolve(strict=True)
-    except OSError:
-        return False, "Missing or inaccessible path"
-
-    matching_root: Optional[Path] = None
-    for root in resolved_roots:
-        if resolved_file.is_relative_to(root):
-            matching_root = root
-            break
-    if matching_root is None:
-        return False, "Outside approved folders"
-
-    # Walk ALL parent folders from file's parent up to drive root so no ancestor junction is missed
-    cur = path.parent
-    reached_root = False
-    while True:
-        if is_reparse_or_symlink(cur):
-            return False, "Parent link or junction detected"
-        try:
-            if cur.resolve(strict=True) == matching_root:
-                reached_root = True
-        except OSError:
-            return False, "Unresolvable parent folder"
-        if cur.parent == cur:
-            break
-        cur = cur.parent
-
-    if not reached_root:
-        return False, "Outside approved folders"
-
-    return True, None
-
-
-def _is_systemic_bin_error(exc: Exception) -> bool:
-    """Return True if failure indicates a fatal Recycle Bin / drive-wide safeguard condition."""
-    msg = str(exc).lower()
-    markers = (
-        "recycle bin disabled",
-        "nukeondelete",
-        "tsf_delete_recycle_if_possible",
-        "predeleteitem aborted",
-        "does not have enough capacity",
-        "recycle bin max size",
-        "cannot resolve drive",
-        "cannot determine volume",
-        "non-fixed drive",
-        "access is denied",
-        "winerror 5",
-        "0x80070005",
-    )
-    return any(m in msg for m in markers)
-
-
-def _process_single_cleaner_item(
-    item_id: str,
-    by_id: dict[str, dict[str, Any]],
+def prune_missing_advisor_items(
+    scan_result: dict[str, Any],
     *,
-    resolved_roots: list[Path],
-    user_temp_resolved_dir: Optional[Path],
-    now: float,
-    trash_fn: Optional[Callable[[str], Any]],
-    bin_policy_fn: Optional[Callable[[Path, int], tuple[bool, Optional[str]]]],
-    log_path: Optional[Path],
-) -> tuple[str, str, int, Optional[str], bool]:
-    """Recheck all safety rules and move one file strictly to Recycle Bin.
-
-    Returns (outcome, reason, size_bytes, skipped_subkind, is_systemic_error).
-    """
-    item = by_id.get(item_id)
-    if item is None:
-        append_cleaner_log("FAILED_UNKNOWN_ID", f"{item_id} (Item not in latest scan)", log_path=log_path)
-        return "failed", "Item not in latest scan", 0, None, False
-
-    raw_path = str(item.get("path") or "")
-    path = Path(raw_path)
-    size_bytes = int(item.get("size_bytes", 0))
-    expected_mtime = item.get("mtime_ts")
-    expected_ctime = item.get("ctime_ts")
-
-    if ".." in path.parts:
-        append_cleaner_log("FAILED_PATH_TRAVERSAL", f"{raw_path} (Path traversal ('..') blocked)", log_path=log_path)
-        return "failed", "Path traversal ('..') blocked", size_bytes, None, False
-    if is_shortcut_file(path):
-        append_cleaner_log("SKIPPED_SHORTCUT", f"{raw_path} (Shortcut file (.lnk/.url))", log_path=log_path)
-        return "skipped", "Shortcut file (.lnk/.url)", size_bytes, "other", False
-    if is_forbidden_path(path):
-        append_cleaner_log("FAILED_FORBIDDEN_PATH", f"{raw_path} (Protected path blocked)", log_path=log_path)
-        return "failed", "Protected path blocked", size_bytes, None, False
-
-    try:
-        st = os.lstat(path)
-    except FileNotFoundError:
-        append_cleaner_log("SKIPPED_MISSING", f"{raw_path} (Missing (removed after scan))", log_path=log_path)
-        return "skipped", "Missing (removed after scan)", size_bytes, "other", False
-    except OSError:
-        append_cleaner_log("FAILED_INACCESSIBLE", f"{raw_path} (Inaccessible path)", log_path=log_path)
-        return "failed", "Inaccessible path", size_bytes, None, True
-
-    if stat.S_ISLNK(st.st_mode) or ((getattr(st, "st_file_attributes", 0) or 0) & FILE_ATTRIBUTE_REPARSE_POINT):
-        append_cleaner_log("SKIPPED_REPARSE", f"{raw_path} (Link or junction)", log_path=log_path)
-        return "skipped", "Link or junction", size_bytes, "other", False
-    if stat.S_ISDIR(st.st_mode):
-        append_cleaner_log("SKIPPED_DIRECTORY", f"{raw_path} (Replaced by directory)", log_path=log_path)
-        return "skipped", "Replaced by directory", size_bytes, "other", False
-
-    within_ok, within_err = _is_within_approved_roots(path, resolved_roots)
-    if not within_ok:
-        msg = within_err or "Outside approved folders"
-        append_cleaner_log("FAILED_OUTSIDE_ROOTS", f"{raw_path} ({msg})", log_path=log_path)
-        return "failed", msg, size_bytes, None, False
-
-    is_temp_item = str(item.get("category") or "") == "User Temp"
-    if not is_temp_item and user_temp_resolved_dir is not None and "test_sandbox" not in [p.lower() for p in path.parts]:
-        try:
-            if path.resolve(strict=True).is_relative_to(user_temp_resolved_dir):
-                is_temp_item = True
-        except OSError:
-            pass
-    if is_temp_item:
-        age_m = now - float(st.st_mtime)
-        age_c = now - float(st.st_ctime)
-        if age_m < TEMP_MIN_AGE_SECONDS or age_c < TEMP_MIN_AGE_SECONDS:
-            reason = "Temp file newer than 24h (created or modified)"
-            append_cleaner_log("SKIPPED_TOO_RECENT", f"{raw_path} ({reason})", log_path=log_path)
-            return "skipped", reason, size_bytes, "too_recent", False
-
-    if (
-        int(st.st_size) != size_bytes
-        or (expected_mtime is not None and abs(float(st.st_mtime) - float(expected_mtime)) > 1e-3)
-        or (expected_ctime is not None and abs(float(st.st_ctime) - float(expected_ctime)) > 1e-3)
-    ):
-        reason = "Changed or replaced after scan"
-        append_cleaner_log("SKIPPED_CHANGED_AFTER_SCAN", f"{raw_path} ({reason})", log_path=log_path)
-        return "skipped", reason, size_bytes, "changed", False
-
-    in_use_blocked, in_use_err = _probe_file_in_use(path)
-    if in_use_blocked:
-        if in_use_err == ERROR_SHARING_VIOLATION:
-            append_cleaner_log("SKIPPED_IN_USE", f"{raw_path} (File in use)", log_path=log_path)
-            return "skipped", "File in use", size_bytes, "in_use", False
-        reason = f"In-use check indeterminate (err={in_use_err})"
-        append_cleaner_log("SKIPPED_IN_USE_UNKNOWN", f"{raw_path} ({reason})", log_path=log_path)
-        return "skipped", reason, size_bytes, "in_use", False
-
-    try:
-        if trash_fn is not None:
-            if bin_policy_fn is not None:
-                ok_bin, bin_err = bin_policy_fn(path, size_bytes)
-                if not ok_bin:
-                    raise PermissionError(bin_err or "Recycle Bin disabled for drive")
-            trash_fn(str(path))
-        else:
-            move_to_recycle_bin_strict(
-                str(path),
-                size_bytes=size_bytes,
-                bin_policy_fn=bin_policy_fn,
-            )
-        append_cleaner_log("MOVED_TO_BIN", f"{path} ({size_bytes} bytes)", log_path=log_path)
-        return "moved", "Moved to Recycle Bin", size_bytes, None, False
-    except Exception as exc:
-        # Never fall back to permanent deletion on move failure
-        reason = f"Move failed: {exc}"
-        append_cleaner_log("FAILED_MOVE", f"{raw_path} ({reason})", log_path=log_path)
-        return "failed", reason, size_bytes, None, _is_systemic_bin_error(exc)
-
-
-def delete_cleaner_items_batched(
-    item_ids: list[str],
-    scanned_items: list[dict[str, Any]],
-    batch_size: int = CLEANER_BATCH_SIZE,
-    trash_fn: Optional[Callable[[str], Any]] = None,
-    log_path: Optional[Path] = None,
-    allowed_roots: Optional[Iterable[Path]] = None,
-    bin_policy_fn: Optional[Callable[[Path, int], tuple[bool, Optional[str]]]] = None,
-    bin_info_fn: Optional[Callable[[Path], dict[str, Any]]] = None,
-    cancel_event: Optional[Any] = None,
-    progress_cb: Optional[Callable[[dict[str, Any]], None]] = None,
+    deep_recount_caches: bool = False,
+    sandbox_mode: bool = False,
     now_ts: Optional[float] = None,
-    check_capacity: bool = True,
-) -> dict[str, Any]:
-    """Move selected files in batches of 250 with pre-flight bin capacity check, logging, and cancellation."""
-    ordered_ids = list(dict.fromkeys(item_ids or []))
-    total_selected = len(ordered_ids)
-    if total_selected == 0:
-        return {
-            "ok": False,
-            "moved_count": 0,
-            "moved_bytes": 0,
-            "deleted_count": 0,
-            "deleted_bytes": 0,
-            "deleted_ids": [],
-            "skipped_count": 0,
-            "skipped_in_use": 0,
-            "skipped_reasons": {},
-            "failed_count": 0,
-            "errors": 0,
-            "failed_reasons": {},
-            "cancelled": False,
-            "cancelled_remaining": 0,
-            "systemic_stopped": False,
-            "systemic_error": None,
-            "blocked_by_capacity": False,
-            "batches_completed": 0,
-            "total_batches": 0,
-            "selected_total": 0,
-            "details": [],
-            "note": "No files were selected.",
-            "log_path": str(get_cleaner_log_path(log_path)),
-        }
+) -> int:
+    """Remove deleted files/folders (and optionally recount caches/programs) in-place; return removed item count."""
+    if not scan_result or not scan_result.get("scanned"):
+        return 0
 
     now = time.time() if now_ts is None else now_ts
-    by_id = {item["id"]: item for item in scanned_items}
+    old_items = list(scan_result.get("items") or [])
+    remaining: list[dict[str, Any]] = []
+    removed_count = 0
+    temp_promoted_bytes = int(scan_result.get("temp_promoted_bytes") or 0)
+    protected_roots = get_protected_app_roots() if deep_recount_caches else []
 
-    # Pre-flight per-drive Recycle Bin capacity check before moving any file
-    if check_capacity or bin_info_fn is not None:
-        selected_objs = [by_id[iid] for iid in ordered_ids if iid in by_id]
-        cap_ok, cap_err, _cap_details = check_recycle_bin_batch_capacity(
-            selected_objs, bin_info_fn=bin_info_fn
-        )
-        if not cap_ok:
-            append_cleaner_log("CAPACITY_CHECK_REFUSED", str(cap_err), log_path=log_path)
-            return {
-                "ok": False,
-                "blocked_by_capacity": True,
-                "error": cap_err,
-                "moved_count": 0,
-                "moved_bytes": 0,
-                "deleted_count": 0,
-                "deleted_bytes": 0,
-                "deleted_ids": [],
-                "skipped_count": 0,
-                "skipped_in_use": 0,
-                "skipped_reasons": {},
-                "failed_count": 0,
-                "errors": 0,
-                "failed_reasons": {},
-                "cancelled": False,
-                "cancelled_remaining": total_selected,
-                "systemic_stopped": True,
-                "systemic_error": cap_err,
-                "batches_completed": 0,
-                "total_batches": math.ceil(total_selected / max(1, int(batch_size))),
-                "selected_total": total_selected,
-                "details": [],
-                "log_path": str(get_cleaner_log_path(log_path)),
-            }
+    refreshed_programs_by_id: Optional[dict[str, dict[str, Any]]] = None
+    if deep_recount_caches and not sandbox_mode:
+        fresh_progs = scan_installed_programs(now_ts=now)
+        refreshed_programs_by_id = {p["id"]: p for p in fresh_progs}
 
-    raw_roots = list(allowed_roots) if allowed_roots is not None else [
-        t.path for t in build_default_scan_targets()
-    ]
-    resolved_roots: list[Path] = []
-    for root in raw_roots:
-        try:
-            if _has_no_reparse_ancestors(root):
-                resolved_roots.append(root.resolve(strict=True))
-        except OSError:
+    for item in old_items:
+        kind = str(item.get("kind") or "")
+        raw_path = str(item.get("path") or "")
+
+        if kind in ("installer", "large_file"):
+            try:
+                still_there = bool(raw_path) and Path(raw_path).exists()
+            except OSError:
+                still_there = False
+            if not still_there:
+                removed_count += 1
+                if item.get("in_temp_root"):
+                    temp_promoted_bytes = max(0, temp_promoted_bytes - int(item.get("size_bytes") or 0))
+                continue
+            remaining.append(item)
             continue
 
-    user_temp_resolved = (
-        Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local")) / "Temp"
+        if kind == "cache_folder":
+            try:
+                root_exists = bool(raw_path) and Path(raw_path).exists()
+            except OSError:
+                root_exists = False
+            if not root_exists:
+                removed_count += 1
+                continue
+
+            if deep_recount_caches:
+                subpaths = [Path(p) for p in (item.get("cache_subpaths") or [raw_path])]
+                total_cnt = 0
+                total_bytes = 0
+                old_bytes = 0
+                recent_bytes = 0
+                max_mtime = 0.0
+                active_subs = 0
+                is_temp_dir = bool(item.get("is_temp_folder"))
+
+                for sub in subpaths:
+                    if not sub.exists() or is_app_protected_path(sub, protected_roots):
+                        continue
+                    active_subs += 1
+                    st = _walk_directory_stats(
+                        sub,
+                        protected_roots=protected_roots,
+                        now_ts=now,
+                        is_temp_dir=is_temp_dir,
+                    )
+                    total_cnt += st["file_count"]
+                    total_bytes += st["total_bytes"]
+                    old_bytes += st["old_bytes"]
+                    recent_bytes += st["recent_bytes"]
+                    if st["max_mtime"] > max_mtime:
+                        max_mtime = st["max_mtime"]
+
+                if total_cnt == 0 and total_bytes == 0:
+                    removed_count += 1
+                    continue
+
+                item = dict(item)
+                eff_mtime = max_mtime or float(item.get("mtime_ts") or now)
+                item["size_bytes"] = total_bytes
+                item["file_count"] = total_cnt
+                item["subtitle"] = f"{total_cnt:,} files"
+                item["mtime_ts"] = eff_mtime
+                item["modified"] = datetime.fromtimestamp(eff_mtime).strftime("%Y-%m-%d %H:%M")
+                item["age_days"] = round(max(0.0, (now - eff_mtime) / 86400.0), 1)
+                if is_temp_dir:
+                    item["reason"] = (
+                        f"{total_cnt:,} temp files ({_format_size_human(old_bytes)} >24h old · "
+                        f"{_format_size_human(recent_bytes)} <24h recent)"
+                    )
+                elif "Cache" in str(item.get("name") or ""):
+                    item["reason"] = (
+                        f"{total_cnt:,} cache files across {max(1, active_subs)} folder"
+                        f"{'s' if active_subs != 1 else ''} · Apps rebuild cache if needed"
+                    )
+                else:
+                    item["reason"] = f"{total_cnt:,} files · Safe temporary files/dumps"
+
+            remaining.append(item)
+            continue
+
+        if kind == "program":
+            if refreshed_programs_by_id is not None:
+                fresh_prog = refreshed_programs_by_id.get(item["id"])
+                if fresh_prog is None:
+                    removed_count += 1
+                    continue
+                remaining.append(fresh_prog)
+                continue
+            install_loc = str(item.get("install_location") or "")
+            if install_loc and not Path(install_loc).exists():
+                item = dict(item)
+                item["install_location"] = ""
+                item["explorer_target"] = ""
+                item["path"] = item.get("publisher") or "Windows Apps & Features"
+            remaining.append(item)
+            continue
+
+        remaining.append(item)
+
+    if refreshed_programs_by_id is not None:
+        existing_ids = {it["id"] for it in remaining if it.get("kind") == "program"}
+        for pid, fresh_prog in refreshed_programs_by_id.items():
+            if pid not in existing_ids:
+                remaining.append(fresh_prog)
+
+    if deep_recount_caches and not sandbox_mode:
+        scan_result["recycle_bin"] = query_recycle_bin_summary()
+
+    scan_result["temp_promoted_bytes"] = temp_promoted_bytes
+    scan_result["items"] = remaining
+    scan_result["summary"] = compute_advisor_summary(
+        remaining,
+        recycle_bin=scan_result.get("recycle_bin"),
+        temp_promoted_bytes=temp_promoted_bytes,
     )
-    try:
-        user_temp_resolved_dir: Optional[Path] = user_temp_resolved.resolve()
-    except OSError:
-        user_temp_resolved_dir = None
-
-    safe_batch = max(1, int(batch_size))
-    total_batches = math.ceil(total_selected / safe_batch)
-
-    deleted_ids: list[str] = []
-    moved_bytes = 0
-    skipped_count = 0
-    skipped_in_use = 0
-    failed_count = 0
-    skipped_reasons: dict[str, int] = {}
-    failed_reasons: dict[str, int] = {}
-    details: list[dict[str, str]] = []
-    cancelled = False
-    systemic_stopped = False
-    systemic_error: Optional[str] = None
-    processed = 0
-    batches_completed = 0
-
-    for b_idx in range(total_batches):
-        if cancel_event is not None and cancel_event.is_set():
-            cancelled = True
-            break
-
-        start_i = b_idx * safe_batch
-        chunk = ordered_ids[start_i : start_i + safe_batch]
-        b_moved = 0
-        b_skipped = 0
-        b_failed = 0
-        b_systemic_msgs: list[str] = []
-
-        for idx_in_batch, iid in enumerate(chunk):
-            if idx_in_batch > 0 and idx_in_batch % 25 == 0 and cancel_event is not None and cancel_event.is_set():
-                cancelled = True
-                break
-
-            outcome, reason, sz, skip_kind, is_sys = _process_single_cleaner_item(
-                iid,
-                by_id,
-                resolved_roots=resolved_roots,
-                user_temp_resolved_dir=user_temp_resolved_dir,
-                now=now,
-                trash_fn=trash_fn,
-                bin_policy_fn=bin_policy_fn,
-                log_path=log_path,
-            )
-            processed += 1
-            raw_p = str((by_id.get(iid) or {}).get("path") or iid)
-            if len(details) < 500:
-                details.append({"path": raw_p, "status": outcome, "reason": reason})
-
-            if outcome == "moved":
-                deleted_ids.append(iid)
-                moved_bytes += sz
-                b_moved += 1
-            elif outcome == "skipped":
-                skipped_count += 1
-                b_skipped += 1
-                if skip_kind == "in_use":
-                    skipped_in_use += 1
-                skipped_reasons[reason] = skipped_reasons.get(reason, 0) + 1
-            else:
-                failed_count += 1
-                b_failed += 1
-                failed_reasons[reason] = failed_reasons.get(reason, 0) + 1
-                if is_sys:
-                    b_systemic_msgs.append(reason)
-                    # Immediate stop on fatal Recycle Bin policy / flag / capacity errors
-                    if any(
-                        tok in reason.lower()
-                        for tok in (
-                            "nukeondelete",
-                            "tsf_delete_recycle_if_possible",
-                            "predeleteitem",
-                            "recycle bin disabled",
-                            "recycle bin max size",
-                            "does not have enough capacity",
-                        )
-                    ):
-                        systemic_stopped = True
-                        systemic_error = reason
-                        break
-
-            if progress_cb is not None and (processed % 25 == 0 or processed == total_selected):
-                progress_cb(
-                    {
-                        "processed": processed,
-                        "total": total_selected,
-                        "pct": round((processed / total_selected) * 100.0, 1),
-                        "current_batch": b_idx + 1,
-                        "total_batches": total_batches,
-                        "moved_count": len(deleted_ids),
-                        "moved_bytes": moved_bytes,
-                        "skipped_count": skipped_count,
-                        "failed_count": failed_count,
-                    }
-                )
-
-        if (
-            not systemic_stopped
-            and b_moved == 0
-            and b_skipped == 0
-            and b_failed >= min(len(chunk), 5)
-            and b_failed > 0
-            and len(b_systemic_msgs) == b_failed
-        ):
-            systemic_stopped = True
-            systemic_error = b_systemic_msgs[0]
-
-        batches_completed += 1
-        append_cleaner_log(
-            "BATCH_MOVE_TO_BIN",
-            (
-                f"batch={b_idx + 1}/{total_batches}, processed={b_moved + b_skipped + b_failed}, "
-                f"moved={b_moved}, skipped={b_skipped}, failed={b_failed}, "
-                f"cancelled={cancelled}, systemic_stopped={systemic_stopped}"
-            ),
-            log_path=log_path,
-        )
-        if systemic_stopped:
-            append_cleaner_log("BATCH_STOPPED_SYSTEMIC", str(systemic_error), log_path=log_path)
-            break
-        if cancelled:
-            break
-
-    cancelled_remaining = max(0, total_selected - processed)
-    append_cleaner_log(
-        "SUMMARY_MOVE_TO_BIN",
-        (
-            f"moved={len(deleted_ids)}, bytes={moved_bytes}, "
-            f"skipped={skipped_count}, failed={failed_count}, "
-            f"cancelled_remaining={cancelled_remaining}"
-        ),
-        log_path=log_path,
-    )
-
-    return {
-        "ok": True,
-        "blocked_by_capacity": False,
-        "moved_count": len(deleted_ids),
-        "moved_bytes": moved_bytes,
-        "deleted_count": len(deleted_ids),
-        "deleted_bytes": moved_bytes,
-        "deleted_ids": deleted_ids,
-        "skipped_count": skipped_count,
-        "skipped_in_use": skipped_in_use,
-        "skipped_reasons": skipped_reasons,
-        "failed_count": failed_count,
-        "errors": failed_count,
-        "failed_reasons": failed_reasons,
-        "cancelled": cancelled,
-        "cancelled_remaining": cancelled_remaining,
-        "systemic_stopped": systemic_stopped,
-        "systemic_error": systemic_error,
-        "batches_completed": batches_completed,
-        "total_batches": total_batches,
-        "selected_total": total_selected,
-        "details": details,
-        "log_path": str(get_cleaner_log_path(log_path)),
-    }
+    return removed_count
 
 
-def delete_cleaner_items(
-    item_ids: list[str],
-    scanned_items: list[dict[str, Any]],
-    trash_fn: Optional[Callable[[str], Any]] = None,
+def open_path_in_explorer(
+    raw_path: str,
+    *,
+    sandbox_mode: bool = False,
     log_path: Optional[Path] = None,
-    allowed_roots: Optional[Iterable[Path]] = None,
-    bin_policy_fn: Optional[Callable[[Path, int], tuple[bool, Optional[str]]]] = None,
-    now_ts: Optional[float] = None,
 ) -> dict[str, Any]:
-    """Recheck every path right before moving ticked files strictly to Recycle Bin (never permanent)."""
-    return delete_cleaner_items_batched(
-        item_ids=item_ids,
-        scanned_items=scanned_items,
-        batch_size=max(1, len(item_ids or [])),
-        trash_fn=trash_fn,
-        log_path=log_path,
-        allowed_roots=allowed_roots,
-        bin_policy_fn=bin_policy_fn,
-        now_ts=now_ts,
-        check_capacity=False,
-    )
+    """Validate an existing file or folder path and reveal/open it in Windows File Explorer."""
+    cleaned = str(raw_path or "").strip()
+    if not cleaned:
+        return {"ok": False, "error": "No path provided."}
+    if any(ch in cleaned for ch in ("\x00", "\n", "\r")) or cleaned.startswith(("-", "/")):
+        return {"ok": False, "error": "Invalid path characters."}
+
+    p = Path(cleaned)
+    if ".." in p.parts:
+        return {"ok": False, "error": "Path traversal ('..') is not allowed."}
+    if not os.path.isabs(cleaned) or not p.drive:
+        return {"ok": False, "error": "Only full Windows paths can be opened."}
+    if not p.exists():
+        return {"ok": False, "missing": True, "error": f"Path no longer exists: {cleaned}"}
+
+    norm = os.path.normpath(cleaned)
+    is_dir = p.is_dir()
+    args = ["explorer.exe", norm] if is_dir else ["explorer.exe", f"/select,{norm}"]
+    mode = "folder" if is_dir else "select"
+
+    if sandbox_mode:
+        append_cleaner_log("EXPLORER_SANDBOX", f"{mode} -> {norm}", log_path=log_path)
+        return {
+            "ok": True,
+            "sandbox_simulated": True,
+            "mode": mode,
+            "path": norm,
+            "command": args,
+        }
+
+    try:
+        subprocess.Popen(args)
+        append_cleaner_log("OPEN_EXPLORER", f"{mode} -> {norm}", log_path=log_path)
+        return {"ok": True, "sandbox_simulated": False, "mode": mode, "path": norm}
+    except OSError as exc:
+        append_cleaner_log("OPEN_EXPLORER_FAILED", f"{norm} ({exc})", log_path=log_path)
+        return {"ok": False, "error": f"Could not open Explorer: {exc}"}
 
 
-def scan_cleaner(targets: Optional[list[ScanTarget]] = None) -> dict[str, Any]:
-    """Perform a read-only scan across %LOCALAPPDATA%\\Temp and Browser Caches."""
-    resolved_targets = build_default_scan_targets() if targets is None else targets
-    file_scan = scan_targets(resolved_targets)
-    running_browsers = detect_running_browsers()
-    running_installers = detect_running_installers()
+def open_windows_settings(
+    target_key: str,
+    *,
+    sandbox_mode: bool = False,
+    log_path: Optional[Path] = None,
+) -> dict[str, Any]:
+    """Open an allowlisted Windows Settings page or Recycle Bin folder."""
+    key = str(target_key or "").strip().lower()
+    if key not in ALLOWED_SETTINGS_SHORTCUTS:
+        return {"ok": False, "error": f"Unsupported shortcut: {target_key}"}
+    uri = ALLOWED_SETTINGS_SHORTCUTS[key]
 
-    return {
-        "mode": "Safe Cleaner Ready",
-        "deletion_enabled": True,
-        "scanned": True,
-        "running_browsers": running_browsers,
-        "running_installers": running_installers,
-        **file_scan,
-    }
+    if sandbox_mode:
+        append_cleaner_log("SHORTCUT_SANDBOX", f"{key} -> {uri}", log_path=log_path)
+        return {"ok": True, "sandbox_simulated": True, "target": key, "uri": uri}
+
+    try:
+        if key == "recycle_bin":
+            subprocess.Popen(["explorer.exe", uri])
+        else:
+            os.startfile(uri)  # type: ignore[attr-defined]
+        append_cleaner_log("OPEN_SHORTCUT", f"{key} -> {uri}", log_path=log_path)
+        return {"ok": True, "sandbox_simulated": False, "target": key, "uri": uri}
+    except OSError as exc:
+        append_cleaner_log("OPEN_SHORTCUT_FAILED", f"{key} ({exc})", log_path=log_path)
+        return {"ok": False, "error": f"Could not open Windows {key}: {exc}"}
 
 
 def _set_file_created_and_modified(path: Path, ts: float) -> None:
@@ -1577,17 +1376,11 @@ def _set_file_created_and_modified(path: Path, ts: float) -> None:
         return
     win_ticks = int((ts + 11644473600.0) * 10_000_000)
     ft = wintypes.FILETIME(win_ticks & 0xFFFFFFFF, (win_ticks >> 32) & 0xFFFFFFFF)
+    kernel32 = ctypes.windll.kernel32
     kernel32.CreateFileW.restype = wintypes.HANDLE
-    h = kernel32.CreateFileW(
-        _to_win32_long_path(path),
-        GENERIC_WRITE,
-        FILE_SHARE_READ | FILE_SHARE_WRITE,
-        None,
-        OPEN_EXISTING,
-        FILE_ATTRIBUTE_NORMAL,
-        None,
-    )
-    if h != INVALID_HANDLE_VALUE:
+    long_p = "\\\\?\\" + os.path.abspath(str(path))
+    h = kernel32.CreateFileW(long_p, 0x40000000, 0x3, None, 3, 0x80, None)
+    if h != wintypes.HANDLE(-1).value:
         try:
             kernel32.SetFileTime(h, ctypes.byref(ft), ctypes.byref(ft), ctypes.byref(ft))
         finally:
@@ -1595,103 +1388,120 @@ def _set_file_created_and_modified(path: Path, ts: float) -> None:
 
 
 class SandboxCleanerBackend:
-    """Isolated dummy folder & mocked Recycle Bin backend for safe Stage 5 interactive testing."""
+    """Isolated dummy folder & mocked Windows data backend for safe Storage Advisor testing."""
 
     def __init__(self, sandbox_root: Path) -> None:
         self.root = sandbox_root
-        self.temp_dir = self.root / "Temp"
-        self.cache_dir = self.root / "ChromeCache" / "Default" / "Cache" / "Cache_Data"
-        self.mock_bin_dir = self.root / "MockRecycleBin"
+        self.lad_dir = self.root / "LocalAppData"
+        self.profile_dir = self.root / "UserProfile"
+        self.temp_dir = self.lad_dir / "Temp"
+        self.cache_dir = self.lad_dir / "Google" / "Chrome" / "User Data" / "Default" / "Cache" / "Cache_Data"
+        self.downloads_dir = self.profile_dir / "Downloads"
+        self.desktop_dir = self.profile_dir / "Desktop"
         self.log_path = self.root / "cleaner_sandbox.log"
-        self._meta_path = self.mock_bin_dir / "_manifest.json"
         self._seed_if_empty()
 
     def _seed_if_empty(self) -> None:
-        self.temp_dir.mkdir(parents=True, exist_ok=True)
-        self.cache_dir.mkdir(parents=True, exist_ok=True)
-        self.mock_bin_dir.mkdir(parents=True, exist_ok=True)
+        for d in (self.temp_dir, self.cache_dir, self.downloads_dir, self.desktop_dir):
+            d.mkdir(parents=True, exist_ok=True)
 
-        existing_files = list(self.temp_dir.glob("*")) + list(self.cache_dir.glob("*"))
-        if not existing_files:
-            old_f = self.temp_dir / "dummy_shader_cache.tmp"
-            old_f.write_bytes(b"S" * 24_576)
-            old_ts = time.time() - 95_000
-            _set_file_created_and_modified(old_f, old_ts)
+        now = time.time()
+        old_45d = now - (45 * 86400)
+        old_120d = now - (120 * 86400)
 
-            new_f = self.temp_dir / "dummy_recent_build.tmp"
-            new_f.write_bytes(b"B" * 8_192)
+        old_installer = self.downloads_dir / "OldAppSetup_v2.1.exe"
+        if not old_installer.exists():
+            old_installer.write_bytes(b"M" * (2 * 1024 * 1024))
+            _set_file_created_and_modified(old_installer, old_45d)
 
-            c1 = self.cache_dir / "f_dummy_001"
-            c1.write_bytes(b"C" * 65_536)
-            _set_file_created_and_modified(c1, old_ts)
+        recent_temp_installer = self.temp_dir / "RecentSetup_tmp.msi"
+        if not recent_temp_installer.exists():
+            recent_temp_installer.write_bytes(b"R" * (512 * 1024))
 
-            c2 = self.cache_dir / "f_dummy_002"
-            c2.write_bytes(b"D" * 16_384)
+        large_iso = self.downloads_dir / "linux_backup_archive.iso"
+        if not large_iso.exists():
+            large_iso.write_bytes(b"I" * (6 * 1024 * 1024))
+            _set_file_created_and_modified(large_iso, old_120d)
 
-    def _load_manifest(self) -> list[dict[str, Any]]:
-        if not self._meta_path.exists():
-            return []
-        try:
-            data = json.loads(self._meta_path.read_text(encoding="utf-8"))
-            return data if isinstance(data, list) else []
-        except (OSError, json.JSONDecodeError):
-            return []
+        old_tmp = self.temp_dir / "dummy_shader_cache.tmp"
+        if not old_tmp.exists():
+            old_tmp.write_bytes(b"S" * 64_000)
+            _set_file_created_and_modified(old_tmp, old_45d)
 
-    def _save_manifest(self, rows: list[dict[str, Any]]) -> None:
-        self._meta_path.write_text(json.dumps(rows, indent=2), encoding="utf-8")
+        c1 = self.cache_dir / "f_dummy_001"
+        if not c1.exists():
+            c1.write_bytes(b"C" * 131_072)
+            _set_file_created_and_modified(c1, old_45d)
+
+        c2 = self.cache_dir / "f_dummy_002"
+        if not c2.exists():
+            c2.write_bytes(b"D" * 65_536)
 
     def scan(self) -> dict[str, Any]:
-        targets = [
-            ScanTarget("User Temp", self.temp_dir),
-            ScanTarget("Chrome Cache", self.cache_dir),
-        ]
-        file_scan = scan_targets(targets)
-        return {
-            "mode": "Sandbox Test Mode (Dummy folders & mocked bin only)",
-            "deletion_enabled": True,
-            "sandbox_mode": True,
-            "scanned": True,
-            "running_browsers": [],
-            "running_installers": [],
-            **file_scan,
-        }
-
-    def move_to_mock_bin(self, file_path: str) -> None:
-        src = Path(file_path)
-        resolved_src = src.resolve(strict=True)
-        resolved_root = self.root.resolve(strict=True)
-        if not resolved_src.is_relative_to(resolved_root):
-            raise PermissionError(f"Sandbox guard blocked path outside sandbox: {file_path}")
-        dest_name = f"{int(time.time() * 1000)}_{src.name}"
-        dest = self.mock_bin_dir / dest_name
-        size_bytes = src.stat().st_size
-        shutil.move(str(src), str(dest))
-        rows = self._load_manifest()
-        rows.append(
+        dummy_programs = [
             {
-                "stored_name": dest_name,
-                "name": src.name,
-                "original_path": str(src),
-                "size_bytes": int(size_bytes),
-                "deleted_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
-            }
-        )
-        self._save_manifest(rows)
-
-    def list_bin(self) -> dict[str, Any]:
-        rows = self._load_manifest()
-        total_bytes = sum(int(r.get("size_bytes", 0)) for r in rows)
-        return {
-            "recycle_bin_count": len(rows),
-            "recycle_bin_size_bytes": total_bytes,
-            "recycle_bin_size_mb": round(total_bytes / (1024 * 1024), 1),
-            "recycle_bin_items": [
-                {
-                    "name": r["name"],
-                    "original_path": r["original_path"],
-                    "size_bytes": r["size_bytes"],
-                    "deleted_at": r["deleted_at"],
-                }
-                for r in rows
-            ],
+                "id": _make_item_id("app", "sandbox_game"),
+                "kind": "program",
+                "category": "Installed Programs",
+                "name": "Sample Game Studio 2024",
+                "subtitle": "Sandbox Publisher",
+                "path": str(self.profile_dir),
+                "explorer_target": str(self.profile_dir),
+                "open_is_dir": True,
+                "size_bytes": 4_200_000_000,
+                "modified": "2025-08-15",
+                "mtime_ts": time.time() - (120 * 86400),
+                "age_days": 120.0,
+                "reason": "Sandbox Publisher · v2.4 · Reported size",
+                "confidence": "Program",
+                "file_count": 1,
+                "publisher": "Sandbox Publisher",
+                "version": "2.4",
+                "install_location": str(self.profile_dir),
+                "temp_protected_recent": False,
+                "action_type": "apps_settings",
+            },
+            {
+                "id": _make_item_id("app", "sandbox_editor"),
+                "kind": "program",
+                "category": "Installed Programs",
+                "name": "Sandbox Video Editor",
+                "subtitle": "Example Tools",
+                "path": "Example Tools",
+                "explorer_target": "",
+                "open_is_dir": True,
+                "size_bytes": 680_000_000,
+                "modified": "2026-01-10",
+                "mtime_ts": time.time() - (20 * 86400),
+                "age_days": 20.0,
+                "reason": "Example Tools · v1.0 · Reported size",
+                "confidence": "Program",
+                "file_count": 1,
+                "publisher": "Example Tools",
+                "version": "1.0",
+                "install_location": "",
+                "temp_protected_recent": False,
+                "action_type": "apps_settings",
+            },
+        ]
+        mock_rbin = {
+            "recycle_bin_count": 4,
+            "recycle_bin_size_bytes": 245 * 1024 * 1024,
+            "recycle_bin_size_mb": 245.0,
         }
+        res = run_storage_advisor_scan(
+            local_app_data=self.lad_dir,
+            user_profile=self.profile_dir,
+            temp_dir=self.temp_dir,
+            large_file_min_bytes=4 * 1024 * 1024,
+            archive_min_bytes=4 * 1024 * 1024,
+            dev_cache_min_bytes=1,
+            programs_fn=lambda: dummy_programs,
+            recycle_bin_fn=lambda: mock_rbin,
+            log_path=self.log_path,
+        )
+        res["mode"] = "Storage Advisor · Sandbox Test Mode (Read-Only)"
+        res["sandbox_mode"] = True
+        res["running_browsers"] = []
+        res["running_installers"] = []
+        return res

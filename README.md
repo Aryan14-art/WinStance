@@ -8,14 +8,14 @@ A lightweight Windows 11 desktop utility for real-time hardware telemetry, accur
 - **Performance**: 60-second sparklines for CPU, Memory, GPU, and Disk with clocks, temperatures (when exposed by hardware/drivers), and Read/Write throughput.
 - **Usage**: Digital Wellbeing-style daily and weekly screen-time history broken down by active desktop use vs. video playback (SMTC / display-required), 24-hour chart, per-app totals and share, click-any-app daily history, and idle detection covering keyboard, mouse, and XInput game controllers.
 - **Storage**: Mounted fixed/removable drives, free/used space, filesystem, and volume labels.
-- **Cleaner**: Scans only `%LOCALAPPDATA%\Temp` (strictly respecting >24-hour created AND modified age rules, refusing symlinks/junctions anywhere in the path, skipping in-use/installer files) and Chrome/Edge/Brave cache folders (`Cache`, `Code Cache`, `GPUCache`). Moves selected items strictly to the Windows Recycle Bin via `IFileOperation` (`FOF_ALLOWUNDO`, aborting unless `TSF_DELETE_RECYCLE_IF_POSSIBLE` is set) — never permanently deletes.
+- **Cleaner (Storage Advisor)**: Fast, read-only cleanup advisor that suggests unused installers, large or stale files (`.zip`, `.iso`, `.exe`, `.msi`, `>= 50 MB`), grouped cache folders (browser caches, `%LOCALAPPDATA%\Temp`, GPU shader caches, crash dumps, and dev caches), installed programs (`EstimatedSize`), and current Recycle Bin usage — with search/age/size/sort filters, `"Why suggested"` context, and one-click **Open in Explorer**, **Copy Path**, **Apps & Features**, **Storage Sense**, or **Recycle Bin** shortcuts. Never deletes, modifies, or recycles any file automatically.
 
 ## Privacy Statement
 
 - **100% local**: All telemetry, SQLite usage history, cleaner logs, and settings stay in `%LOCALAPPDATA%\LaptopManager\`. Nothing is uploaded anywhere.
 - **No window titles or website URLs**: The usage tracker records only executable names (e.g., `brave.exe`, `code.exe`) and whether an active video/SMTC session is playing — never page titles, window captions, or visited websites.
 - **No keystrokes or controller inputs stored**: Keyboard, mouse, and XInput game controller polling records only the timestamp of the last activity.
-- **Safe cleaner scope**: Passwords, Cookies, History, Site Storage, Documents, Downloads, and files newer than 24 hours in Temp are never collected or moved.
+- **Read-only cleaner advisor**: Storage Advisor never deletes, moves, or modifies any file. It skips symlinks, NTFS junctions, browser passwords/cookies/history/site storage, and Laptop Manager's own folders, and lets you inspect exact paths or jump to File Explorer / Windows Settings manually.
 
 ## Screenshots Checklist
 
@@ -24,7 +24,7 @@ A lightweight Windows 11 desktop utility for real-time hardware telemetry, accur
 - `docs/screenshots/performance.png` — 60-second sparklines
 - `docs/screenshots/usage.png` — Weekly & 24-hour Digital Wellbeing history
 - `docs/screenshots/storage.png` — Drive capacity cards
-- `docs/screenshots/cleaner.png` — Safe cache/Temp scanner with item inspection
+- `docs/screenshots/cleaner.png` — Storage Advisor showing reclaimable space suggestions, filters, and Explorer actions
 
 ## Requirements
 

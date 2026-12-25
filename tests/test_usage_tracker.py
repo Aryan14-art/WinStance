@@ -669,12 +669,18 @@ class UsageTrackerTests(unittest.TestCase):
         self.assertEqual(lm_hist["total_seconds"], 1595)
 
         # 7. API delegation smoke test
+        class _FrozenDate(date):
+            @classmethod
+            def today(cls) -> date:
+                return today
+
         tel = TelemetrySampler(10)
         try:
             api = LaptopManagerAPI(tel, tr, lambda: None, lambda: None)
-            self.assertEqual(api.get_usage_day("2026-12-05")["hourly_note"], "Hourly detail not recorded")
-            self.assertEqual(api.get_usage_week(-1)["tracked_days_count"], 2)
-            self.assertEqual(api.get_app_history("brave.exe")["days_used"], 2)
+            with patch("backend.usage_tracker.date", _FrozenDate):
+                self.assertEqual(api.get_usage_day("2026-12-05")["hourly_note"], "Hourly detail not recorded")
+                self.assertEqual(api.get_usage_week(-1)["tracked_days_count"], 2)
+                self.assertEqual(api.get_app_history("brave.exe")["days_used"], 2)
         finally:
             tel.stop()
 

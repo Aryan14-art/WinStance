@@ -444,70 +444,100 @@
         <div id="drives-container" class="drives-grid"></div>
       </section>
 
-      <!-- CLEANER TAB -->
+      <!-- CLEANER / STORAGE ADVISOR TAB -->
       <section id="tab-cleaner" class="tab-panel">
         <div class="card cleaner-toolbar">
           <div class="cleaner-meta">
             <div class="cleaner-title-row">
-              <span class="card-label" id="cleaner-mode-label">Safe Cleaner Ready</span>
-              <div class="cleaner-selection-wrap">
-                <span class="selected-summary" id="cleaner-selected-summary">Selected: 0 files (0 B)</span>
-                <button class="btn-ghost btn-xs hidden" id="btn-clear-selection" type="button">Clear</button>
+              <div class="min-w-0">
+                <span class="card-label" id="cleaner-mode-label">Storage Advisor Ready (Read-Only)</span>
+                <div class="muted small" id="cleaner-breakdown">Suggests unused installers, large/old files, grouped caches, and installed apps — never deletes anything automatically.</div>
+              </div>
+              <div class="advisor-quick-links">
+                <button class="btn-ghost btn-xs" id="btn-open-rbin-settings" type="button" title="Open Windows Recycle Bin">Recycle Bin (<span id="advisor-rbin-size">0 B</span>)</button>
+                <button class="btn-ghost btn-xs" id="btn-open-apps-settings" type="button" title="Open Windows Installed Apps settings">Apps &amp; Features</button>
+                <button class="btn-ghost btn-xs" id="btn-open-storage-sense" type="button" title="Open Windows Storage Sense settings">Storage Sense</button>
               </div>
             </div>
-            <div class="muted small hidden" id="cleaner-breakdown"></div>
-            <span class="muted small">Scope: %LOCALAPPDATA%\Temp (&gt;24h created &amp; modified) &amp; Browser Caches only · Never Passwords, Cookies, History, Site Storage, Documents, or Downloads</span>
+          </div>
+
+          <div class="advisor-summary-grid" id="advisor-summary-grid">
+            <button class="advisor-kpi-card" type="button" data-advisor-cat="Installers">
+              <span class="kpi-label">Installers</span>
+              <span class="kpi-val" id="kpi-installers-bytes">0 B</span>
+              <span class="kpi-sub muted" id="kpi-installers-count">0 files</span>
+            </button>
+            <button class="advisor-kpi-card" type="button" data-advisor-cat="Large & Old Files">
+              <span class="kpi-label">Large &amp; Old Files</span>
+              <span class="kpi-val" id="kpi-large-bytes">0 B</span>
+              <span class="kpi-sub muted" id="kpi-large-count">0 files</span>
+            </button>
+            <button class="advisor-kpi-card" type="button" data-advisor-cat="Caches & Temp">
+              <span class="kpi-label">Caches &amp; Temp</span>
+              <span class="kpi-val" id="kpi-caches-bytes">0 B</span>
+              <span class="kpi-sub muted" id="kpi-caches-count">0 folders</span>
+            </button>
+            <button class="advisor-kpi-card" type="button" data-advisor-cat="Installed Programs">
+              <span class="kpi-label">Programs</span>
+              <span class="kpi-val" id="kpi-programs-bytes">0 B</span>
+              <span class="kpi-sub muted" id="kpi-programs-count">0 apps</span>
+            </button>
           </div>
 
           <div class="cleaner-controls-split">
-            <div class="cleaner-filter-group">
-              <span class="group-label">Filters</span>
-              <button class="btn-ghost active" id="btn-filter-all" type="button">All ages</button>
-              <button class="btn-ghost" id="btn-filter-24h" type="button">Older than 24h</button>
+            <div class="cleaner-action-group">
+              <button class="btn-accent" id="btn-scan-cleaner" type="button">Scan Suggestions</button>
               <div id="cleaner-category-pills" class="category-pills hidden"></div>
+              <div class="advisor-meta-actions">
+                <button class="btn-ghost btn-xs hidden" id="btn-restore-dismissed" type="button">Restore Hidden (0)</button>
+                <button class="btn-ghost btn-xs" id="btn-view-folders" type="button" disabled>Folders (0)</button>
+                <button class="btn-ghost btn-xs" id="btn-view-log" type="button">View Log</button>
+              </div>
             </div>
 
-            <div class="cleaner-action-group">
-              <span class="group-label">Actions</span>
-              <button class="btn-accent" id="btn-scan-cleaner" type="button">Scan</button>
-              <button class="btn-ghost" id="btn-view-folders" type="button" disabled>Scanned Folders (0)</button>
-              <button class="btn-ghost" id="btn-view-log" type="button">View Log</button>
-              <button class="btn-danger btn-with-icon" id="btn-delete-selected" type="button" disabled title="Move ticked files to Recycle Bin">
-                <svg class="btn-bin-svg" width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-                  <path d="M2.5 4.5h11M6 4.5V3a1 1 0 0 1 1-1h2a1 1 0 0 1 1 1v1.5M4.5 4.5l.6 8.5a1 1 0 0 0 1 .9h3.8a1 1 0 0 0 1-.9l.6-8.5" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/>
-                </svg>
-                <span id="btn-delete-label">Move to Bin (0)</span>
-              </button>
+            <div class="advisor-filter-bar">
+              <input
+                type="search"
+                id="advisor-search-input"
+                class="advisor-input advisor-search"
+                placeholder="Search file, path, folder, or app..."
+                aria-label="Search cleaner suggestions"
+              />
+              <select id="advisor-age-filter" class="advisor-input advisor-select" aria-label="Filter by age">
+                <option value="0">All ages</option>
+                <option value="1">Older than 24h</option>
+                <option value="30">Older than 30 days</option>
+                <option value="90">Older than 90 days</option>
+              </select>
+              <select id="advisor-size-filter" class="advisor-input advisor-select" aria-label="Filter by minimum size">
+                <option value="0">Any size</option>
+                <option value="10">10 MB+</option>
+                <option value="100">100 MB+</option>
+                <option value="500">500 MB+</option>
+              </select>
+              <select id="advisor-sort-select" class="advisor-input advisor-select" aria-label="Sort suggestions">
+                <option value="size_desc">Largest first</option>
+                <option value="age_desc">Oldest first</option>
+                <option value="age_asc">Newest first</option>
+                <option value="name_asc">Name A–Z</option>
+              </select>
             </div>
           </div>
 
           <div id="cleaner-browser-warn" class="browser-warn hidden"></div>
           <div id="cleaner-installer-warn" class="browser-warn hidden"></div>
-          <div id="cleaner-select-view-banner" class="select-view-banner hidden">
-            <span id="cleaner-select-view-text"></span>
-            <button class="btn-ghost btn-xs" id="btn-select-all-in-view" type="button">Select all in view</button>
-          </div>
-          <div id="cleaner-batch-progress" class="batch-progress-banner hidden">
-            <div class="batch-progress-head">
-              <span id="cleaner-batch-text">Preparing Move to Bin...</span>
-              <button class="btn-ghost btn-xs" id="btn-cancel-batch" type="button">Cancel</button>
-            </div>
-            <div class="progress-bar"><div class="progress-fill" id="cleaner-batch-bar" style="width: 0%"></div></div>
-          </div>
-          <div id="cleaner-result-banner" class="result-banner hidden"></div>
         </div>
 
         <div class="cleaner-workspace">
           <div class="card table-card">
             <div class="table-scroll">
-              <table class="cleaner-table">
+              <table class="cleaner-table advisor-table">
                 <thead>
                   <tr>
-                    <th class="col-chk"><input type="checkbox" id="chk-select-all" title="Select all eligible rows on current page" aria-label="Select all eligible rows on current page" /></th>
-                    <th class="col-cat">Category</th>
-                    <th class="col-path">Path</th>
+                    <th class="col-item">Suggestion</th>
                     <th class="col-size">Size</th>
-                    <th class="col-date">Modified</th>
+                    <th class="col-date">Date</th>
+                    <th class="col-act">Action</th>
                   </tr>
                 </thead>
                 <tbody id="cleaner-tbody"></tbody>
@@ -524,10 +554,19 @@
 
           <div class="card details-card" id="cleaner-details-card">
             <div class="details-head">
-              <span class="card-label">Item Details</span>
-              <span class="muted small" id="detail-meta">Click any row to inspect its full path</span>
+              <div class="min-w-0">
+                <span class="card-label">Suggestion Details</span>
+                <span class="muted small" id="detail-meta" style="margin-left:8px;">Click any suggestion to inspect its path and actions</span>
+              </div>
+              <div class="details-actions">
+                <button class="btn-accent btn-xs" id="btn-detail-explorer" type="button" disabled>Open in Explorer</button>
+                <button class="btn-ghost btn-xs hidden" id="btn-detail-apps" type="button">Apps &amp; Features</button>
+                <button class="btn-ghost btn-xs" id="btn-detail-copy" type="button" disabled>Copy Path</button>
+                <button class="btn-ghost btn-xs" id="btn-detail-dismiss" type="button" disabled>Dismiss</button>
+              </div>
             </div>
-            <div class="details-path" id="detail-path">No file selected for inspection.</div>
+            <div class="details-path" id="detail-path">No suggestion selected yet.</div>
+            <div class="muted small" id="detail-reason"></div>
           </div>
         </div>
       </section>
@@ -546,63 +585,14 @@
       <div class="card modal-box" role="dialog" aria-modal="true" aria-labelledby="folders-modal-title">
         <div class="modal-head">
           <div>
-            <div class="card-label" id="folders-modal-title">Exact Folders Scanned</div>
-            <div class="muted small">Only User Temp and allowlisted Browser Cache subdirectories are scanned.</div>
+            <div class="card-label" id="folders-modal-title">Exact Locations Scanned</div>
+            <div class="muted small">Read-only inspection of user folders, Temp, browser caches, and shader caches.</div>
           </div>
           <button class="win-btn" id="btn-close-folders" type="button" aria-label="Close scanned folders modal" title="Close">✕</button>
         </div>
         <div id="folders-modal-list" class="bin-list"></div>
         <div class="modal-foot">
           <button class="btn-ghost" id="btn-ok-folders" type="button">Close</button>
-        </div>
-      </div>
-    </div>
-
-    <!-- Confirm Move to Bin Modal -->
-    <div id="confirm-delete-modal" class="modal-backdrop hidden">
-      <div class="card modal-box" role="dialog" aria-modal="true" aria-labelledby="confirm-delete-title">
-        <div class="modal-head">
-          <div>
-            <div class="card-label" id="confirm-delete-title">Confirm Move to Recycle Bin</div>
-            <div class="muted small" id="confirm-delete-summary" style="margin-top:4px; color: var(--text-primary);"></div>
-          </div>
-          <button class="win-btn" id="btn-close-delete-modal" type="button" aria-label="Close confirmation modal" title="Close">✕</button>
-        </div>
-        <div class="muted small">
-          Only ticked files will be moved to the Recycle Bin. Files currently in use will be skipped and logged.
-        </div>
-        <div class="modal-foot">
-          <button class="btn-ghost" id="btn-cancel-delete" type="button">Cancel</button>
-          <button class="btn-danger btn-with-icon" id="btn-confirm-delete" type="button">
-            <svg class="btn-bin-svg" width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-              <path d="M2.5 4.5h11M6 4.5V3a1 1 0 0 1 1-1h2a1 1 0 0 1 1 1v1.5M4.5 4.5l.6 8.5a1 1 0 0 0 1 .9h3.8a1 1 0 0 0 1-.9l.6-8.5" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/>
-            </svg>
-            <span>Move to Recycle Bin</span>
-          </button>
-        </div>
-      </div>
-    </div>
-
-    <!-- Large Selection Second Confirmation Modal (> 500 files or > 500 MB) -->
-    <div id="confirm-large-delete-modal" class="modal-backdrop hidden">
-      <div class="card modal-box" role="dialog" aria-modal="true" aria-labelledby="confirm-large-title">
-        <div class="modal-head">
-          <div>
-            <div class="card-label" id="confirm-large-title">Confirm Large Move to Recycle Bin</div>
-            <div class="muted small" id="confirm-large-summary" style="margin-top:4px; color: var(--text-primary);"></div>
-          </div>
-          <button class="win-btn" id="btn-close-large-delete-modal" type="button" aria-label="Close large confirmation modal" title="Close">✕</button>
-        </div>
-        <div id="confirm-large-breakdown" class="bin-list"></div>
-        <div id="confirm-large-browser-warn" class="browser-warn hidden"></div>
-        <div class="muted small" style="color: var(--text-primary);">
-          Files go to the Windows Recycle Bin and still use disk space until you empty the Recycle Bin in Windows.
-        </div>
-        <div class="modal-foot">
-          <button class="btn-ghost" id="btn-cancel-large-delete" type="button">Cancel</button>
-          <button class="btn-danger btn-with-icon" id="btn-confirm-large-delete" type="button">
-            <span>Move All to Recycle Bin</span>
-          </button>
         </div>
       </div>
     </div>

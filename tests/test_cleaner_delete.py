@@ -1,137 +1,270 @@
-"""Unit tests for Stage 5 cleaner deletion, tested strictly on dummy folders & mocked bin."""
+"""Tests for Storage Advisor actions, filtering, sorting, dismissal, registry reading, and Explorer navigation."""
 
 from __future__ import annotations
 
-import ctypes
-from ctypes import wintypes
+import os
 from pathlib import Path
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
+import winreg
 
-from backend import cleaner as cleaner_mod
 from backend.api import LaptopManagerAPI
 from backend.cleaner import (
     SandboxCleanerBackend,
-    ScanTarget,
-    _set_file_created_and_modified,
-    delete_cleaner_items,
-    is_file_in_use,
-    read_cleaner_log,
-    scan_targets,
+    open_path_in_explorer,
+    open_windows_settings,
+    query_advisor_items,
+    scan_installed_programs,
 )
 from backend.telemetry import TelemetrySampler
 from backend.usage_tracker import UsageTracker
 
 
-class CleanerDeleteSandboxTests(unittest.TestCase):
+class StorageAdvisorBehaviorTests(unittest.TestCase):
     def setUp(self) -> None:
         self._tmpdir = tempfile.TemporaryDirectory()
-        self.sandbox_root = Path(self._tmpdir.name) / "test_sandbox"
-        self.sandbox = SandboxCleanerBackend(self.sandbox_root)
+        self.root = Path(self._tmpdir.name)
+        self.sample_dir = self.root / "MyDownloads"
+        self.sample_dir.mkdir(parents=True, exist_ok=True)
+        self.sample_file = self.sample_dir / "installer_v1.msi"
+        self.sample_file.write_bytes(b"X" * 1024)
+        self.log_path = self.root / "advisor.log"
 
     def tearDown(self) -> None:
         self._tmpdir.cleanup()
 
-    def test_deletes_only_ticked_dummy_files_to_mocked_bin_and_logs(self) -> None:
-        scan = self.sandbox.scan()
-        self.assertEqual(scan["total_files"], 4)
-        items = scan["items"]
+    def test_no_destructive_deletion_apis_exposed(self) -> None:
+        for removed_name in (
+            "delete_selected",
+            "start_delete_selected",
+            "get_delete_progress",
+            "cancel_delete_job",
+            "empty_recycle_bin",
+        ):
+            self.assertFalse(hasattr(LaptopManagerAPI, removed_name), f"{removed_name} should be removed")
 
-        # Tick only 2 of the 4 dummy files
-        ticked = [items[0]["id"], items[2]["id"]]
-        unticked_paths = [Path(items[1]["path"]), Path(items[3]["path"])]
-        ticked_paths = [Path(items[0]["path"]), Path(items[2]["path"])]
+    def test_open_in_explorer_validates_paths_and_uses_safe_args(self) -> None:
+        for bad in (
+            "",
+            "relative\\file.txt",
+            str(self.sample_dir / ".." / "MyDownloads" / "installer_v1.msi"),
+            "-flag",
+            "/flag",
+            "C:\\does_not_exist_12345.bin",
+            f"{self.sample_file}\x00evil",
+        ):
+            res = open_path_in_explorer(bad, sandbox_mode=False, log_path=self.log_path)
+            self.assertFalse(res["ok"], f"Expected invalid path rejection for: {bad!r}")
 
-        res = delete_cleaner_items(
-            item_ids=ticked,
-            scanned_items=items,
-            trash_fn=self.sandbox.move_to_mock_bin,
-            log_path=self.sandbox.log_path,
-        )
+        sim_file = open_path_in_explorer(str(self.sample_file), sandbox_mode=True, log_path=self.log_path)
+        self.assertTrue(sim_file["ok"])
+        self.assertTrue(sim_file["sandbox_simulated"])
+        self.assertEqual(sim_file["mode"], "select")
+        self.assertEqual(sim_file["command"], ["explorer.exe", f"/select,{os.path.normpath(str(self.sample_file))}"])
 
-        self.assertTrue(res["ok"])
-        self.assertEqual(res["deleted_count"], 2)
-        self.assertEqual(res["skipped_in_use"], 0)
+        with patch("backend.cleaner.subprocess.Popen") as popen_mock:
+            real_file = open_path_in_explorer(str(self.sample_file), sandbox_mode=False, log_path=self.log_path)
+            self.assertTrue(real_file["ok"])
+            self.assertEqual(real_file["mode"], "select")
+            popen_mock.assert_called_once_with(["explorer.exe", f"/select,{os.path.normpath(str(self.sample_file))}"])
 
-        # Ticked files moved out of dummy folder into mocked bin; unticked stay untouched
-        for p in ticked_paths:
-            self.assertFalse(p.exists())
-        for p in unticked_paths:
-            self.assertTrue(p.exists())
+            popen_mock.reset_mock()
+            real_dir = open_path_in_explorer(str(self.sample_dir), sandbox_mode=False, log_path=self.log_path)
+            self.assertTrue(real_dir["ok"])
+            self.assertEqual(real_dir["mode"], "folder")
+            popen_mock.assert_called_once_with(["explorer.exe", os.path.normpath(str(self.sample_dir))])
 
-        bin_state = self.sandbox.list_bin()
-        self.assertEqual(bin_state["recycle_bin_count"], 2)
+    def test_open_windows_settings_allowlist_only(self) -> None:
+        bad = open_windows_settings("arbitrary_cmd", sandbox_mode=True, log_path=self.log_path)
+        self.assertFalse(bad["ok"])
 
-        log_lines = read_cleaner_log(log_path=self.sandbox.log_path)
-        self.assertTrue(any("MOVED_TO_BIN" in line for line in log_lines))
-        self.assertTrue(any("SUMMARY_MOVE_TO_BIN" in line for line in log_lines))
+        for key in ("apps", "storage", "recycle_bin"):
+            sim = open_windows_settings(key, sandbox_mode=True, log_path=self.log_path)
+            self.assertTrue(sim["ok"])
+            self.assertTrue(sim["sandbox_simulated"])
 
-    def test_skips_file_in_use_and_logs(self) -> None:
-        now = time.time()
-        locked_file = self.sandbox.temp_dir / "locked_in_use.tmp"
-        locked_file.write_bytes(b"locked" * 50)
-        _set_file_created_and_modified(locked_file, now - 95_000)
+        with (
+            patch("backend.cleaner.subprocess.Popen") as popen_mock,
+            patch("backend.cleaner.os.startfile") as startfile_mock,
+        ):
+            self.assertTrue(open_windows_settings("apps", sandbox_mode=False, log_path=self.log_path)["ok"])
+            startfile_mock.assert_called_once_with("ms-settings:appsfeatures")
+            self.assertTrue(open_windows_settings("recycle_bin", sandbox_mode=False, log_path=self.log_path)["ok"])
+            popen_mock.assert_called_once_with(["explorer.exe", "shell:RecycleBinFolder"])
 
-        scan = scan_targets([ScanTarget("User Temp", self.sandbox.temp_dir)], now_ts=now)
-        locked_item = next(i for i in scan["items"] if Path(i["path"]) == locked_file)
+    def test_installed_programs_registry_reader(self) -> None:
+        class _FakeKey:
+            def __init__(self, path: str) -> None:
+                self.path = path
 
-        # Open an exclusive Windows handle simulating an active app lock
-        k32 = ctypes.windll.kernel32
-        k32.CreateFileW.restype = wintypes.HANDLE
-        handle = k32.CreateFileW(str(locked_file), 0xC0000000, 0, None, 3, 0x80, None)
-        self.assertNotEqual(handle, wintypes.HANDLE(-1).value)
+            def __enter__(self) -> _FakeKey:
+                return self
+
+            def __exit__(self, *_a: object) -> None:
+                pass
+
+        subkeys_data = {
+            "AppA": {
+                "DisplayName": "Large Tool Pro",
+                "Publisher": "Example Corp",
+                "DisplayVersion": "3.1",
+                "EstimatedSize": 500_000,  # KB -> ~512 MB
+                "InstallDate": "20250601",
+                "InstallLocation": str(self.sample_dir),
+                "SystemComponent": 0,
+            },
+            "SysComp": {
+                "DisplayName": "Hidden System Driver",
+                "EstimatedSize": 999_999,
+                "SystemComponent": 1,
+            },
+        }
+
+        def fake_open_key(hive: object, subkey: str) -> _FakeKey:
+            if subkey.endswith(r"\Uninstall"):
+                tag = "HKCU" if hive == winreg.HKEY_CURRENT_USER else "HKLM"
+                return _FakeKey(f"{tag}:{subkey}")
+            for name in subkeys_data:
+                if subkey.endswith(name):
+                    return _FakeKey(name)
+            raise OSError("missing")
+
+        def fake_query_info(key: _FakeKey) -> tuple[int, int, int]:
+            if key.path.startswith("HKCU:"):
+                return (len(subkeys_data), 0, 0)
+            return (0, 0, 0)
+
+        def fake_enum_key(key: _FakeKey, idx: int) -> str:
+            return list(subkeys_data.keys())[idx]
+
+        def fake_query_val(key: _FakeKey, name: str) -> tuple[object, int]:
+            vals = subkeys_data.get(key.path, {})
+            if name not in vals:
+                raise OSError("not set")
+            return vals[name], 1
+
+        with (
+            patch("backend.cleaner.winreg.OpenKey", side_effect=fake_open_key),
+            patch("backend.cleaner.winreg.QueryInfoKey", side_effect=fake_query_info),
+            patch("backend.cleaner.winreg.EnumKey", side_effect=fake_enum_key),
+            patch("backend.cleaner.winreg.QueryValueEx", side_effect=fake_query_val),
+        ):
+            programs = scan_installed_programs(now_ts=time.time())
+
+        self.assertEqual(len(programs), 1)
+        self.assertEqual(programs[0]["name"], "Large Tool Pro")
+        self.assertEqual(programs[0]["size_bytes"], 500_000 * 1024)
+        self.assertEqual(programs[0]["modified"], "2025-06-01")
+        self.assertEqual(programs[0]["explorer_target"], str(self.sample_dir))
+
+    def test_query_filter_sort_and_session_dismiss_restore(self) -> None:
+        items = [
+            {
+                "id": "i1",
+                "category": "Installers",
+                "name": "AlphaSetup.exe",
+                "path": "C:\\Users\\Demo\\Downloads\\AlphaSetup.exe",
+                "reason": "Old installer",
+                "publisher": "",
+                "size_bytes": 50 * 1024 * 1024,
+                "age_days": 120.0,
+            },
+            {
+                "id": "i2",
+                "category": "Large & Old Files",
+                "name": "BigMovie.mkv",
+                "path": "C:\\Users\\Demo\\Videos\\BigMovie.mkv",
+                "reason": "Large file",
+                "publisher": "",
+                "size_bytes": 900 * 1024 * 1024,
+                "age_days": 15.0,
+            },
+            {
+                "id": "i3",
+                "category": "Installed Programs",
+                "name": "Zed Studio",
+                "path": "C:\\Program Files\\Zed",
+                "reason": "Acme Software",
+                "publisher": "Acme Software",
+                "size_bytes": 200 * 1024 * 1024,
+                "age_days": 45.0,
+            },
+        ]
+
+        q1 = query_advisor_items(items, min_size_mb=100, sort_by="size_desc")
+        self.assertEqual([x["id"] for x in q1["items"]], ["i2", "i3"])
+
+        q2 = query_advisor_items(items, min_age_days=30, sort_by="age_desc")
+        self.assertEqual([x["id"] for x in q2["items"]], ["i1", "i3"])
+
+        q3 = query_advisor_items(items, search="acme")
+        self.assertEqual([x["id"] for x in q3["items"]], ["i3"])
+
+        # API dismiss & restore workflow using sandbox
+        sandbox = SandboxCleanerBackend(self.root / "test_sandbox")
+        tmp_db = self.root / "usage.db"
+        tel = TelemetrySampler(10)
+        usg = UsageTracker(db_path=tmp_db, seed_boot_uptime=False)
         try:
-            self.assertTrue(is_file_in_use(locked_file))
-            res = delete_cleaner_items(
-                item_ids=[locked_item["id"]],
-                scanned_items=scan["items"],
-                trash_fn=self.sandbox.move_to_mock_bin,
-                log_path=self.sandbox.log_path,
-                now_ts=now,
-            )
-            self.assertEqual(res["deleted_count"], 0)
-            self.assertEqual(res["skipped_in_use"], 1)
-            self.assertTrue(locked_file.exists())
+            api = LaptopManagerAPI(tel, usg, lambda: None, lambda: None, sandbox_cleaner=sandbox)
+            scanned = api.scan_cleaner()
+            before_total = scanned["summary"]["total_items"]
+            first_id = scanned["items"][0]["id"]
+            after_dismiss = api.dismiss_advisor_item(first_id)
+            self.assertEqual(after_dismiss["summary"]["total_items"], before_total - 1)
+            self.assertEqual(after_dismiss["dismissed_count"], 1)
+
+            after_restore = api.restore_dismissed_advisor_items()
+            self.assertEqual(after_restore["summary"]["total_items"], before_total)
+            self.assertEqual(after_restore["dismissed_count"], 0)
         finally:
-            k32.CloseHandle(handle)
+            tel.stop()
+            usg.stop()
 
-        log_lines = read_cleaner_log(log_path=self.sandbox.log_path)
-        self.assertTrue(any("SKIPPED_IN_USE" in line for line in log_lines))
-
-    def test_mocked_move_to_bin_flow_and_no_empty_bin_api(self) -> None:
-        tmp_db = self.sandbox_root / "u.db"
-        telemetry = TelemetrySampler(10)
-        usage = UsageTracker(db_path=tmp_db, seed_boot_uptime=False)
+    def test_prunes_deleted_files_and_emptied_caches_automatically(self) -> None:
+        sandbox = SandboxCleanerBackend(self.root / "test_sandbox_prune")
+        tmp_db = self.root / "usage_prune.db"
+        tel = TelemetrySampler(10)
+        usg = UsageTracker(db_path=tmp_db, seed_boot_uptime=False)
         try:
-            api = LaptopManagerAPI(
-                telemetry=telemetry,
-                usage_tracker=usage,
-                on_minimize=lambda: None,
-                on_hide_to_tray=lambda: None,
-                sandbox_cleaner=self.sandbox,
-            )
+            api = LaptopManagerAPI(tel, usg, lambda: None, lambda: None, sandbox_cleaner=sandbox)
+            scanned = api.scan_cleaner()
+            before_total = scanned["summary"]["total_items"]
+            iso_item = next(it for it in scanned["items"] if it["name"] == "linux_backup_archive.iso")
+            iso_path = Path(iso_item["path"])
+            self.assertTrue(iso_path.exists())
 
-            self.assertFalse(hasattr(api, "empty_recycle_bin"))
-            self.assertFalse(hasattr(api, "get_recycle_bin"))
-            self.assertFalse(hasattr(cleaner_mod, "empty_recycle_bin"))
-            self.assertFalse(hasattr(cleaner_mod, "_default_empty_recycle_bin"))
+            # Delete the large ISO externally (simulating user deleting in Windows File Explorer)
+            iso_path.unlink()
 
-            scan_view = api.scan_cleaner()
-            self.assertTrue(scan_view["sandbox_mode"])
-            self.assertEqual(scan_view["total_files"], 4)
+            # Calling open_in_explorer on the deleted item reports missing=True and prunes it immediately
+            exp_res = api.open_in_explorer(str(iso_path))
+            self.assertFalse(exp_res["ok"])
+            self.assertTrue(exp_res.get("missing"))
 
-            first_id = scan_view["items"][0]["id"]  # Chrome Cache item (not recent Temp)
-            del_res = api.delete_selected([first_id])
-            self.assertEqual(del_res["deleted_count"], 1)
-            self.assertEqual(del_res["cleaner"]["total_files"], 3)
-            self.assertEqual(self.sandbox.list_bin()["recycle_bin_count"], 1)
+            after_view = api.query_advisor_view()
+            self.assertEqual(after_view["summary"]["total_items"], before_total - 1)
+            self.assertFalse(any(it["name"] == "linux_backup_archive.iso" for it in after_view["items"]))
 
-            log_res = api.get_cleaner_log()
-            self.assertTrue(any("MOVED_TO_BIN" in l for l in log_res["lines"]))
+            # Delete second installer externally and verify sync_cleaner_deleted removes it and updates bytes
+            exe_item = next(it for it in after_view["items"] if it["name"] == "OldAppSetup_v2.1.exe")
+            Path(exe_item["path"]).unlink()
+            synced = api.sync_cleaner_deleted(deep=False)
+            self.assertEqual(synced["removed_count"], 1)
+            self.assertEqual(synced["summary"]["total_items"], before_total - 2)
+
+            # Empty all Chrome cache files externally; deep sync removes the Chrome Cache group row
+            for f in list(sandbox.cache_dir.glob("*")):
+                if f.is_file():
+                    f.unlink()
+            deep_synced = api.sync_cleaner_deleted(deep=True)
+            self.assertEqual(deep_synced["removed_count"], 1)
+            self.assertFalse(any(it["name"] == "Chrome Cache" for it in deep_synced["items"]))
         finally:
-            telemetry.stop()
-            usage.stop()
+            tel.stop()
+            usg.stop()
 
 
 if __name__ == "__main__":
