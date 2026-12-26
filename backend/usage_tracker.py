@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import csv
 import ctypes
 from ctypes import wintypes
 from dataclasses import dataclass
@@ -734,6 +735,18 @@ class _DisplayPowerWatcher:
         user32.UnregisterClassW(cls_name, hinst)
 
 
+def _normalize_exe_and_display(exe_name: str, display_name: str, known_map: dict[str, str]) -> tuple[str, str]:
+    """Normalize app executable names (including legacy main.py / LaptopManager.exe -> WinStance.exe)."""
+    low = str(exe_name or "").lower()
+    if low in ("main.py", "laptopmanager.exe", "winstance.exe"):
+        return "WinStance.exe", "WinStance"
+    if exe_name == UNATTRIBUTED_EXE:
+        return UNATTRIBUTED_EXE, UNATTRIBUTED_DISPLAY
+    if exe_name == "Unknown":
+        return "Unknown", PROTECTED_APP_DISPLAY
+    return exe_name, known_map.get(low, display_name)
+
+
 class _SingleTrackerLock:
     """Per-database exclusive lock preventing two tracker instances on the same DB."""
 
@@ -814,10 +827,12 @@ class UsageTracker:
         enforce_single_tracker_lock: bool = True,
         controller_monitor: Optional[XInputMonitor] = None,
         desktop_visible_fn: Optional[Callable[[], bool]] = None,
+        idle_threshold_min: int = 5,
     ) -> None:
         self.db_path = Path(db_path) if db_path is not None else (get_data_dir() / "usage.db")
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._clock_fn = clock_fn or (lambda: (time.monotonic(), time.time()))
+        self._idle_threshold_sec: float = float(max(1, min(60, int(idle_threshold_min))) * 60)
         self._desktop_visible_fn: Callable[[], bool] = (
             desktop_visible_fn or can_see_active_input_desktop
         )
@@ -1039,7 +1054,7 @@ class UsageTracker:
             return "Unknown", PROTECTED_APP_DISPLAY
         current_pid = os.getpid() if own_pid is None else own_pid
         if pid == current_pid:
-            return "LaptopManager.exe", "Laptop Manager"
+            return "WinStance.exe", "WinStance"
 
         known = KNOWN_APP_NAMES.get(exe_name.lower())
         if known:
@@ -1455,7 +1470,7 @@ class UsageTracker:
                 )
                 if (
                     not self._last_was_video
-                    and elapsed_no_input >= IDLE_THRESHOLD_SECONDS
+                    and elapsed_no_input >= self._idle_threshold_sec
                     and not self._rolled_back_for_stretch
                 ):
                     rolled = self._rollback_active_since_locked(
@@ -1500,7 +1515,7 @@ class UsageTracker:
                 )
                 if (
                     not self._last_was_video
-                    and pre_input_elapsed >= IDLE_THRESHOLD_SECONDS
+                    and pre_input_elapsed >= self._idle_threshold_sec
                     and not self._rolled_back_for_stretch
                 ):
                     rolled += self._rollback_active_since_locked(
@@ -1542,7 +1557,7 @@ class UsageTracker:
                 ex = fg_exe or "Unknown"
                 disp = fg_display or ex
                 self._emit_counted_seconds(now_mono, now_wall, dt_mono, ex, disp, "video")
-            elif no_input_elapsed >= IDLE_THRESHOLD_SECONDS:
+            elif no_input_elapsed >= self._idle_threshold_sec:
                 if not self._rolled_back_for_stretch:
                     rolled += self._rollback_active_since_locked(
                         self._idle_anchor_wall, now_mono=now_mono, now_wall=now_wall
@@ -1910,15 +1925,7 @@ class UsageTracker:
             "SELECT exe_name, display_name, seconds FROM app_usage WHERE date = ?",
             (d_str,),
         ).fetchall():
-            norm_exe = "LaptopManager.exe" if exe_name.lower() == "main.py" else exe_name
-            if norm_exe == UNATTRIBUTED_EXE:
-                resolved = UNATTRIBUTED_DISPLAY
-            elif norm_exe == "Unknown":
-                resolved = PROTECTED_APP_DISPLAY
-            elif norm_exe == "LaptopManager.exe":
-                resolved = "Laptop Manager"
-            else:
-                resolved = KNOWN_APP_NAMES.get(norm_exe.lower(), display_name)
+            norm_exe, resolved = _normalize_exe_and_display(exe_name, display_name, KNOWN_APP_NAMES)
             if norm_exe in app_map:
                 app_map[norm_exe]["seconds"] += float(secs)
             else:
@@ -1935,7 +1942,7 @@ class UsageTracker:
                 """,
                 (d_str,),
             ).fetchall():
-                norm_exe = "LaptopManager.exe" if exe_name.lower() == "main.py" else exe_name
+                norm_exe, _ = _normalize_exe_and_display(exe_name, "", KNOWN_APP_NAMES)
                 video_by_exe[norm_exe] = video_by_exe.get(norm_exe, 0) + int(dur)
 
         raw_list = [
@@ -2151,15 +2158,7 @@ class UsageTracker:
             "SELECT exe_name, display_name, seconds FROM app_usage WHERE date >= ? AND date <= ?",
             (w_start_s, min(w_end_s, today_str)),
         ).fetchall():
-            norm_exe = "LaptopManager.exe" if exe_name.lower() == "main.py" else exe_name
-            if norm_exe == UNATTRIBUTED_EXE:
-                resolved = UNATTRIBUTED_DISPLAY
-            elif norm_exe == "Unknown":
-                resolved = PROTECTED_APP_DISPLAY
-            elif norm_exe == "LaptopManager.exe":
-                resolved = "Laptop Manager"
-            else:
-                resolved = KNOWN_APP_NAMES.get(norm_exe.lower(), display_name)
+            norm_exe, resolved = _normalize_exe_and_display(exe_name, display_name, KNOWN_APP_NAMES)
             if norm_exe in app_agg:
                 app_agg[norm_exe]["seconds"] += float(secs)
             else:
@@ -2299,18 +2298,18 @@ class UsageTracker:
         self, exe_name: str, today_override: Optional[date] = None
     ) -> dict[str, Any]:
         """Return per-day recorded history for a single application executable."""
-        target = "LaptopManager.exe" if exe_name.lower() == "main.py" else exe_name
+        target, resolved_display = _normalize_exe_and_display(exe_name, exe_name, KNOWN_APP_NAMES)
         today = today_override or date.today()
         today_str = today.isoformat()
 
         with self._lock:
             self._flush_locked()
             upgrade_day, _ = self._get_upgrade_meta_locked()
-            if target == "LaptopManager.exe":
+            if target == "WinStance.exe":
                 raw_rows = self._conn.execute(
                     """
                     SELECT date, display_name, seconds
-                    FROM app_usage WHERE LOWER(exe_name) IN ('laptopmanager.exe', 'main.py')
+                    FROM app_usage WHERE LOWER(exe_name) IN ('winstance.exe', 'laptopmanager.exe', 'main.py')
                     ORDER BY date DESC
                     """
                 ).fetchall()
@@ -2357,18 +2356,9 @@ class UsageTracker:
             )
 
         history: list[dict[str, Any]] = []
-        resolved_display = (
-            UNATTRIBUTED_DISPLAY
-            if target == UNATTRIBUTED_EXE
-            else PROTECTED_APP_DISPLAY
-            if target == "Unknown"
-            else "Laptop Manager"
-            if target == "LaptopManager.exe"
-            else KNOWN_APP_NAMES.get(target.lower(), target)
-        )
         for d_s in sorted(by_date_app.keys(), reverse=True):
             disp, secs = by_date_app[d_s]
-            if target not in ("LaptopManager.exe", UNATTRIBUTED_EXE, "Unknown") and disp:
+            if target not in ("WinStance.exe", UNATTRIBUTED_EXE, "Unknown") and disp:
                 resolved_display = KNOWN_APP_NAMES.get(target.lower(), disp)
             cls = self._classify_day_state(
                 d_str=d_s,
@@ -2468,7 +2458,7 @@ class UsageTracker:
         recorded_dates = self.get_recorded_dates(today_override=today)
 
         return {
-            "idle_threshold_min": int(IDLE_THRESHOLD_SECONDS // 60),
+            "idle_threshold_min": int(round(self._idle_threshold_sec // 60)),
             "live_uptime_min": live_uptime_min,
             "screen_time_today_sec": int(round(today_active_sec)),
             "screen_time_today_min": round(today_active_sec / 60.0, 1),
@@ -2477,6 +2467,62 @@ class UsageTracker:
             "recorded_dates": recorded_dates,
             "today_date": today_str,
         }
+
+    def set_idle_threshold_minutes(self, minutes: int) -> int:
+        """Update idle threshold (in minutes) safely at runtime and return applied minutes."""
+        clamped = max(1, min(60, int(minutes)))
+        with self._lock:
+            self._idle_threshold_sec = float(clamped * 60)
+        return clamped
+
+    def export_usage_csv(self, out_path: Path, today_override: Optional[date] = None) -> dict[str, Any]:
+        """Export recorded daily & per-app screen-time history (no titles or URLs) to CSV."""
+        today = today_override or date.today()
+        recorded = self.get_recorded_dates(today_override=today)
+        rows_written = 0
+        out = Path(out_path)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        with out.open("w", newline="", encoding="utf-8-sig") as fh:
+            writer = csv.writer(fh)
+            writer.writerow(
+                [
+                    "date",
+                    "status",
+                    "day_active_seconds",
+                    "day_video_seconds",
+                    "app_exe",
+                    "app_name",
+                    "app_seconds",
+                    "app_video_seconds",
+                ]
+            )
+            for d_str in recorded:
+                dv = self.get_day_view(d_str, today_override=today)
+                day_status = dv.get("status_label") or "Complete"
+                day_tot = int(dv.get("total_seconds") or 0)
+                day_vid = dv.get("video_seconds")
+                day_vid_str = "" if day_vid is None else str(int(day_vid))
+                apps = dv.get("apps") or []
+                if not apps:
+                    writer.writerow([d_str, day_status, day_tot, day_vid_str, "", "", 0, ""])
+                    rows_written += 1
+                    continue
+                for a in apps:
+                    av = a.get("video_seconds")
+                    writer.writerow(
+                        [
+                            d_str,
+                            day_status,
+                            day_tot,
+                            day_vid_str,
+                            str(a.get("exe") or ""),
+                            str(a.get("name") or ""),
+                            int(a.get("seconds") or 0),
+                            "" if av is None else str(int(av)),
+                        ]
+                    )
+                    rows_written += 1
+        return {"ok": True, "path": str(out), "rows": rows_written, "days": len(recorded)}
 
 
 def migrate_hidden_desktop_unattributed(

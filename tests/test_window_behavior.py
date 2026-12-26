@@ -158,7 +158,7 @@ class WindowAndThemeTests(unittest.TestCase):
                 telemetry._read_top_processes(limit=10)
                 res = telemetry._read_top_processes(limit=10)
                 names = [p["name"] for p in res["by_memory"]]
-                self.assertIn("Laptop Manager", names)
+                self.assertIn("WinStance", names)
                 self.assertIn("python.exe", names)
                 self.assertIn("Memory Compression", names)
 
@@ -177,7 +177,7 @@ class WindowAndThemeTests(unittest.TestCase):
                 nt_names = [p["name"] for p in res_nt["by_memory"]]
                 self.assertNotIn("System Idle Process", nt_names)
                 self.assertIn("System", nt_names)
-                self.assertIn("Laptop Manager", nt_names)
+                self.assertIn("WinStance", nt_names)
                 self.assertIn("python.exe (2)", nt_names)
                 self.assertIn("Memory Compression", nt_names)
                 py_row = next(p for p in res_nt["by_memory"] if p["name"] == "python.exe (2)")
@@ -235,32 +235,49 @@ class WindowAndThemeTests(unittest.TestCase):
             on_end.assert_called_once()
         cancel_native_drag()
 
-    def test_unified_data_dir_and_no_additive_migration(self) -> None:
+    def test_unified_data_dir_and_legacy_migration(self) -> None:
         import os
+        import sqlite3
         import tempfile
         import backend.config as cfg
 
-        self.assertFalse(hasattr(cfg, "migrate_legacy_data_if_needed"))
         with tempfile.TemporaryDirectory() as td:
-            saved = os.environ.pop("LAPTOP_MANAGER_DATA_DIR", None)
+            saved_w = os.environ.pop("WINSTANCE_DATA_DIR", None)
+            saved_l = os.environ.pop("LAPTOP_MANAGER_DATA_DIR", None)
             try:
+                # Seed legacy %LOCALAPPDATA%\LaptopManager data and verify one-time safe copy to WinStance
+                legacy_dir = Path(td) / "LaptopManager"
+                legacy_dir.mkdir(parents=True, exist_ok=True)
+                legacy_db = legacy_dir / "usage.db"
+                con = sqlite3.connect(str(legacy_db))
+                with con:
+                    con.execute("CREATE TABLE daily_usage (date TEXT PRIMARY KEY, active_seconds REAL)")
+                    con.execute("INSERT INTO daily_usage VALUES ('2026-12-08', 1234.0)")
+                con.close()
+                (legacy_dir / "settings.json").write_text('{"theme": "light"}', encoding="utf-8")
+
                 with patch.dict(os.environ, {"LOCALAPPDATA": td}):
-                    expected = Path(td) / "LaptopManager"
+                    expected = Path(td) / "WinStance"
                     self.assertEqual(cfg.get_data_dir(), expected)
+                    self.assertTrue((expected / "usage.db").exists())
+                    self.assertTrue((expected / "settings.json").exists())
+                    self.assertTrue(legacy_db.exists())
             finally:
-                if saved is not None:
-                    os.environ["LAPTOP_MANAGER_DATA_DIR"] = saved
+                if saved_w is not None:
+                    os.environ["WINSTANCE_DATA_DIR"] = saved_w
+                if saved_l is not None:
+                    os.environ["LAPTOP_MANAGER_DATA_DIR"] = saved_l
 
     def test_startup_targets_packaged_exe_only(self) -> None:
         from backend.startup import build_startup_command
 
         cmd = build_startup_command()
-        self.assertIn("LaptopManager.exe", cmd)
+        self.assertIn("WinStance.exe", cmd)
         self.assertTrue(cmd.endswith("--minimized"))
         self.assertNotIn("pythonw.exe", cmd.lower())
         self.assertNotIn("main.py", cmd.lower())
 
-    def test_old_main_py_rows_normalized_to_laptop_manager_exe(self) -> None:
+    def test_old_main_py_and_legacy_exe_rows_normalized_to_winstance_exe(self) -> None:
         import sqlite3
         import tempfile
         from datetime import date
@@ -272,7 +289,7 @@ class WindowAndThemeTests(unittest.TestCase):
                 con.execute("CREATE TABLE daily_usage (date TEXT PRIMARY KEY, active_seconds REAL, uptime_seconds REAL)")
                 con.execute("CREATE TABLE app_usage (date TEXT, exe_name TEXT, display_name TEXT, seconds REAL, PRIMARY KEY (date, exe_name))")
                 today_str = date.today().isoformat()
-                con.execute("INSERT INTO app_usage VALUES (?, 'main.py', 'Laptop Manager', 45.0)", (today_str,))
+                con.execute("INSERT INTO app_usage VALUES (?, 'main.py', 'WinStance', 45.0)", (today_str,))
                 con.execute("INSERT INTO app_usage VALUES (?, 'LaptopManager.exe', 'Laptop Manager', 15.0)", (today_str,))
             con.close()
 
@@ -280,9 +297,10 @@ class WindowAndThemeTests(unittest.TestCase):
             try:
                 snap = tr.get_usage_snapshot()
                 apps = {a["exe"]: a for a in snap["top_apps"]}
-                self.assertIn("LaptopManager.exe", apps)
+                self.assertIn("WinStance.exe", apps)
                 self.assertNotIn("main.py", apps)
-                self.assertEqual(apps["LaptopManager.exe"]["seconds"], 60)
+                self.assertNotIn("LaptopManager.exe", apps)
+                self.assertEqual(apps["WinStance.exe"]["seconds"], 60)
                 self.assertTrue(snap["weekly_history"][-1]["is_today"])
                 self.assertFalse(snap["weekly_history"][0]["is_today"])
             finally:
@@ -292,7 +310,8 @@ class WindowAndThemeTests(unittest.TestCase):
         html = Path("ui/index.html").read_text(encoding="utf-8")
         js = Path("ui/app.js").read_text(encoding="utf-8")
         css = Path("ui/styles.css").read_text(encoding="utf-8")
-        self.assertIn("v0.9.0", html)
+        self.assertIn("v1.0.0", html)
+        self.assertIn("WinStance", html)
         self.assertNotIn("Stage 6", html)
         self.assertIn("Awake time", html)
         self.assertIn("Awake time", js)
@@ -311,6 +330,9 @@ class WindowAndThemeTests(unittest.TestCase):
         self.assertNotIn("Free of ${d.total_gb}", js)
         self.assertIn("#tab-cleaner.active", css)
         self.assertIn(".date-cell { white-space: nowrap; }", css)
+        self.assertIn('data-theme="light"', css)
+        self.assertIn('data-theme="high_contrast"', css)
+        self.assertIn("prefers-reduced-motion", css)
         self.assertIn("In progress", html)
         self.assertIn("In progress", js)
         self.assertIn("At least", js)
@@ -485,19 +507,45 @@ class WindowAndThemeTests(unittest.TestCase):
         from backend.telemetry import TelemetrySampler
         from backend.usage_tracker import XInputMonitor
 
-        # 1. No NVIDIA GPU (pynvml missing / init fails)
-        with patch.object(tel_mod, "pynvml", None):
+        # 1. No hardware GPU detected (pynvml missing AND no DXGI adapter)
+        with (
+            patch.object(tel_mod, "pynvml", None),
+            patch.object(tel_mod, "select_primary_gpu_adapter", return_value=None),
+        ):
             ts = TelemetrySampler(10)
             try:
+                ts._dxgi_gpu_cache = None
                 gpu = ts._read_gpu()
                 self.assertFalse(gpu["available"])
                 self.assertEqual(gpu["name"], "GPU")
                 self.assertEqual(gpu["pct"], 0)
                 self.assertEqual(gpu["temp"], "Not available")
-                snap = ts.get_snapshot()
-                self.assertFalse(snap["overview"]["gpu_available"])
             finally:
                 ts.stop()
+
+        # 1b. Non-NVIDIA AMD/Intel GPU via DXGI + PDH counters (no NVML needed)
+        amd_adapter = {
+            "name": "AMD Radeon(TM) Graphics",
+            "vendor_id": 0x1002,
+            "luid": "luid_0x00000000_0x0000aaaa",
+            "vram_total_bytes": 4 * tel_mod.GIB,
+        }
+        with (
+            patch.object(tel_mod, "pynvml", None),
+            patch.object(tel_mod, "select_primary_gpu_adapter", return_value=amd_adapter),
+        ):
+            ts_amd = TelemetrySampler(10)
+            try:
+                gpu = ts_amd._read_gpu((37, "3D"), 1 * tel_mod.GIB)
+                self.assertTrue(gpu["available"])
+                self.assertEqual(gpu["name"], "AMD Radeon(TM) Graphics")
+                self.assertEqual(gpu["pct"], 37)
+                self.assertEqual(gpu["pct_source"], "pdh")
+                self.assertEqual(gpu["vram_used_gb"], 1.0)
+                self.assertEqual(gpu["vram_total_gb"], 4.0)
+                self.assertEqual(gpu["temp"], "Not available")
+            finally:
+                ts_amd.stop()
 
         ts = TelemetrySampler(10)
         try:
@@ -571,8 +619,8 @@ class WindowAndThemeTests(unittest.TestCase):
         js = Path("ui/app.js").read_text(encoding="utf-8")
         css = Path("ui/styles.css").read_text(encoding="utf-8")
         self.assertIn('ovGpuTitleEl.textContent = "GPU";', js)
-        self.assertIn("No NVIDIA GPU", js)
-        self.assertIn("NVIDIA GPU telemetry not available", js)
+        self.assertIn("No hardware GPU detected", js)
+        self.assertIn("Hardware GPU telemetry not available", js)
         self.assertIn(".value-na", css)
 
         tracked = subprocess.check_output(["git", "ls-files"], text=True).splitlines()
@@ -721,6 +769,9 @@ class WindowAndThemeTests(unittest.TestCase):
         mon.gpu_engine_available = True
         mon._enable_gpu_engine = True
         mon._nvidia_luid = "luid_0x00000000_0x00001111"
+        mon._gpu_luid = "luid_0x00000000_0x00001111"
+        mon._prefer_nvidia_only = True
+        mon.gpu_mem_available = False
         mon._last_luid_refresh = 1000.0
         mon._primed = True
 
@@ -770,6 +821,83 @@ class WindowAndThemeTests(unittest.TestCase):
         self.assertIn("Busiest GPU engine, like Task Manager", js)
         self.assertIn("ovGpuValEl.title = gpuTooltip;", js)
         self.assertIn("perfGpuValEl.title =", js)
+
+    def test_network_throughput_and_universal_vram_extraction(self) -> None:
+        import backend.telemetry as tel_mod
+
+        mem_samples = [
+            ("luid_0x00000000_0x00001111_phys_0", float(512 * tel_mod.MIB)),
+            ("luid_0x00000000_0x00002222_phys_0", float(2 * tel_mod.GIB)),
+        ]
+        self.assertEqual(
+            tel_mod.extract_gpu_dedicated_usage_bytes(mem_samples, "luid_0x00000000_0x00002222"),
+            2 * tel_mod.GIB,
+        )
+        self.assertIsNone(
+            tel_mod.extract_gpu_dedicated_usage_bytes(mem_samples, "luid_0x00000000_0xdeadbeef")
+        )
+
+        best = tel_mod.select_primary_gpu_adapter(
+            [
+                {"name": "Intel(R) UHD", "vendor_id": 0x8086, "luid": "luid_igpu", "vram_total_bytes": 128},
+                {"name": "AMD Radeon RX", "vendor_id": 0x1002, "luid": "luid_dgpu", "vram_total_bytes": 8 * tel_mod.GIB},
+            ]
+        )
+        self.assertIsNotNone(best)
+        assert best is not None
+        self.assertEqual(best["name"], "AMD Radeon RX")
+
+        ts = TelemetrySampler(10)
+        try:
+            net0 = type("Net", (), {"bytes_recv": 1_000_000, "bytes_sent": 500_000})()
+            net1 = type("Net", (), {"bytes_recv": 2_250_000, "bytes_sent": 750_000})()
+            ts._prev_net_io = net0
+            ts._prev_net_ts = 100.0
+            ts._last_net_nic_ts = 100.0
+            ts._net_adapter_cache = "Wi-Fi"
+            with (
+                patch.object(ts, "_safe_psutil_net_io", return_value=net1),
+                patch.object(tel_mod.time, "monotonic", return_value=101.0),
+            ):
+                down_mbps, up_mbps, adapter = ts._read_network_activity()
+            self.assertEqual(adapter, "Wi-Fi")
+            self.assertAlmostEqual(down_mbps, 10.0, places=1)
+            self.assertAlmostEqual(up_mbps, 2.0, places=1)
+        finally:
+            ts.stop()
+
+    def test_battery_plugged_in_states_charging_full_and_held_limit(self) -> None:
+        import backend.telemetry as tel_mod
+        from types import SimpleNamespace
+
+        def _fake_sps(ac: int, flag: int, pct: int):
+            def _fill(ptr):
+                obj = ptr._obj
+                obj.ACLineStatus = ac
+                obj.BatteryFlag = flag
+                obj.BatteryLifePercent = pct
+                obj.BatteryLifeTime = 0xFFFFFFFF
+                return 1
+
+            return _fill
+
+        with (
+            patch("backend.telemetry.psutil.sensors_battery", return_value=SimpleNamespace(percent=80, power_plugged=True, secsleft=-2)),
+            patch("backend.telemetry.kernel32.GetSystemPowerStatus", side_effect=_fake_sps(1, 1, 80)),
+        ):
+            self.assertEqual(TelemetrySampler._read_battery_status(), {"pct": 80, "state": "Plugged in"})
+
+        with (
+            patch("backend.telemetry.psutil.sensors_battery", return_value=SimpleNamespace(percent=62, power_plugged=True, secsleft=-2)),
+            patch("backend.telemetry.kernel32.GetSystemPowerStatus", side_effect=_fake_sps(1, 9, 62)),
+        ):
+            self.assertEqual(TelemetrySampler._read_battery_status(), {"pct": 62, "state": "Plugged in · Charging"})
+
+        with (
+            patch("backend.telemetry.psutil.sensors_battery", return_value=SimpleNamespace(percent=100, power_plugged=True, secsleft=-2)),
+            patch("backend.telemetry.kernel32.GetSystemPowerStatus", side_effect=_fake_sps(1, 1, 100)),
+        ):
+            self.assertEqual(TelemetrySampler._read_battery_status(), {"pct": 100, "state": "Plugged in · Full"})
 
 
 if __name__ == "__main__":

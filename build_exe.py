@@ -1,4 +1,4 @@
-"""Stage 6 build script: package Laptop Manager into a Windows .exe and Desktop shortcut."""
+"""Build script: package WinStance into a Windows .exe and Desktop shortcut."""
 
 from __future__ import annotations
 
@@ -9,40 +9,20 @@ import subprocess
 import sys
 
 ROOT_DIR = Path(__file__).resolve().parent
-DIST_APP_DIR = ROOT_DIR / "dist" / "LaptopManager"
-EXE_PATH = DIST_APP_DIR / "LaptopManager.exe"
+DIST_APP_DIR = ROOT_DIR / "dist" / "WinStance"
+EXE_PATH = DIST_APP_DIR / "WinStance.exe"
 ICON_PATH = ROOT_DIR / "assets" / "app.ico"
 
 
 def build_executable() -> Path:
-    """Build dist/LaptopManager/LaptopManager.exe with PyInstaller (--onedir --noconsole)."""
+    """Build dist/WinStance/WinStance.exe cleanly using portable WinStance.spec."""
     pyinstaller_cmd = [
         sys.executable,
         "-m",
         "PyInstaller",
         "--noconfirm",
         "--clean",
-        "--onedir",
-        "--windowed",
-        "--name",
-        "LaptopManager",
-        "--icon",
-        str(ICON_PATH),
-        "--add-data",
-        f"{ROOT_DIR / 'ui'};ui",
-        "--add-data",
-        f"{ROOT_DIR / 'assets'};assets",
-        "--collect-all",
-        "webview",
-        "--hidden-import",
-        "pystray._win32",
-        "--hidden-import",
-        "clr_loader",
-        "--hidden-import",
-        "pythonnet",
-        "--hidden-import",
-        "pynvml",
-        str(ROOT_DIR / "main.py"),
+        str(ROOT_DIR / "WinStance.spec"),
     ]
     subprocess.run(pyinstaller_cmd, cwd=str(ROOT_DIR), check=True)
     if not EXE_PATH.exists():
@@ -71,10 +51,10 @@ def get_desktop_dir() -> Path:
 
 
 def create_desktop_shortcut(target_exe: Path = EXE_PATH) -> Path:
-    """Create/update 'Laptop Manager.lnk' on the user's Desktop."""
+    """Create/update 'WinStance.lnk' on the user's Desktop."""
     desktop_dir = get_desktop_dir()
     desktop_dir.mkdir(parents=True, exist_ok=True)
-    shortcut_path = desktop_dir / "Laptop Manager.lnk"
+    shortcut_path = desktop_dir / "WinStance.lnk"
 
     ps_esc = lambda s: str(s).replace("'", "''")
     ps_script = (
@@ -83,7 +63,7 @@ def create_desktop_shortcut(target_exe: Path = EXE_PATH) -> Path:
         f"$sc.TargetPath = '{ps_esc(target_exe)}'; "
         f"$sc.WorkingDirectory = '{ps_esc(target_exe.parent)}'; "
         f"$sc.IconLocation = '{ps_esc(target_exe)},0'; "
-        "$sc.Description = 'Laptop Manager'; "
+        "$sc.Description = 'WinStance'; "
         "$sc.Save()"
     )
     subprocess.run(

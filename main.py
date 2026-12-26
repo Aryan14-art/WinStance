@@ -1,4 +1,4 @@
-"""Entry point for Laptop Manager."""
+"""Entry point for WinStance."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ from PIL import Image
 import pystray
 import webview
 
-from backend.api import LaptopManagerAPI
+from backend.api import WinStanceAPI
 from backend.cleaner import SandboxCleanerBackend
 from backend.config import (
     APP_TITLE,
@@ -311,6 +311,19 @@ class AppRuntime:
             )
             apply_windows11_style(hwnd)
 
+    def pick_folder(self) -> Optional[str]:
+        if not self.window:
+            return None
+        try:
+            res = self.window.create_file_dialog(webview.FOLDER_DIALOG)
+            if isinstance(res, (list, tuple)) and res:
+                return str(res[0])
+            if isinstance(res, str) and res:
+                return res
+        except Exception:
+            pass
+        return None
+
     def _start_tray(self) -> None:
         icon_path = get_resource_dir() / "assets" / "app.ico"
         tray_image = Image.open(icon_path)
@@ -318,7 +331,7 @@ class AppRuntime:
             pystray.MenuItem("Open", lambda _icon, _item: self.show_window(), default=True),
             pystray.MenuItem("Quit", lambda _icon, _item: self.quit_app()),
         )
-        self.tray = pystray.Icon("laptop_manager", tray_image, APP_TITLE, menu)
+        self.tray = pystray.Icon("winstance", tray_image, APP_TITLE, menu)
         self.tray.run()
 
     def _watch_show_signals(self) -> None:
@@ -344,7 +357,7 @@ class AppRuntime:
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Laptop Manager")
+    parser = argparse.ArgumentParser(description="WinStance")
     parser.add_argument(
         "--minimized",
         action="store_true",
@@ -353,7 +366,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--sandbox-cleaner",
         action="store_true",
-        help="Use isolated dummy folders and a mocked Recycle Bin for safe cleaner testing.",
+        help="Use isolated dummy folders and mocked Recycle Bin for safe Storage Advisor testing.",
     )
     return parser.parse_args()
 
@@ -370,7 +383,7 @@ def main() -> None:
         guard.release()
         show_fatal_error(
             APP_TITLE,
-            "Microsoft Edge WebView2 Runtime is required to run Laptop Manager.\n\n"
+            "Microsoft Edge WebView2 Runtime is required to run WinStance.\n\n"
             "Please install the Microsoft Edge WebView2 Evergreen Runtime and launch the app again.",
         )
         return
@@ -388,9 +401,10 @@ def main() -> None:
     if isinstance(raw_x, (int, float)) and isinstance(raw_y, (int, float)):
         x, y = clamp_window_position(int(raw_x), int(raw_y), width, height)
 
+    idle_min = int(settings.get("idle_threshold_min") or 5)
     telemetry = TelemetrySampler(history_seconds=60)
     telemetry.start()
-    usage_tracker = UsageTracker()
+    usage_tracker = UsageTracker(idle_threshold_min=idle_min)
     usage_tracker.start()
 
     res_dir = get_resource_dir()
@@ -403,7 +417,7 @@ def main() -> None:
         telemetry=telemetry,
         usage_tracker=usage_tracker,
     )
-    api = LaptopManagerAPI(
+    api = WinStanceAPI(
         telemetry=telemetry,
         usage_tracker=usage_tracker,
         on_minimize=runtime.minimize_window,
@@ -411,12 +425,14 @@ def main() -> None:
         on_is_maximized=lambda: runtime.is_maximized,
         on_start_drag=runtime.start_drag,
         on_start_resize=runtime.start_resize,
+        on_pick_folder=runtime.pick_folder,
         on_hide_to_tray=runtime.hide_to_tray,
         sandbox_cleaner=sandbox_cleaner,
     )
 
     ui_url = (res_dir / "ui" / "index.html").as_uri()
     icon_path = str(res_dir / "assets" / "app.ico")
+    bg_color = "#F3F4F6" if settings.get("theme") == "light" else ("#000000" if settings.get("theme") == "high_contrast" else "#0B0B0D")
 
     window = webview.create_window(
         title=APP_TITLE,
@@ -433,7 +449,7 @@ def main() -> None:
         easy_drag=False,
         shadow=True,
         on_top=False,
-        background_color="#0B0B0D",
+        background_color=bg_color,
     )
     runtime.window = window
     window.events.closing += runtime.on_closing

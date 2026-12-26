@@ -23,6 +23,14 @@ import psutil
 from backend.config import get_data_dir, get_resource_dir
 
 shell32 = ctypes.windll.shell32
+ole32 = ctypes.windll.ole32
+
+_KNOWN_FOLDER_GUIDS = {
+    "Downloads": "{374DE290-123F-4565-9164-39C4925E467B}",
+    "Desktop": "{B4BFCC3A-DB2C-424C-B029-7FE99A87C641}",
+    "Videos": "{18989B1D-99B5-455B-841C-AB7C74E4DDFC}",
+    "Documents": "{FDD39AD0-238F-46AF-ADB4-6C85480369C7}",
+}
 
 FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
 CREATE_NO_WINDOW = 0x08000000
@@ -221,9 +229,9 @@ def is_shortcut_file(path: Path) -> bool:
 
 
 def get_protected_app_roots() -> list[Path]:
-    """Return resolved directories belonging to Laptop Manager that scans must never suggest."""
+    """Return resolved directories belonging to WinStance that scans must never suggest."""
     roots: list[Path] = []
-    candidates: list[Path] = [get_data_dir()]
+    candidates: list[Path] = [get_data_dir(create=False)]
     res_dir = get_resource_dir()
     if getattr(sys, "frozen", False):
         candidates.append(Path(sys.executable).resolve().parent)
@@ -375,6 +383,61 @@ def _resolve_user_profile(user_profile: Optional[Path] = None) -> Path:
         return Path(user_profile)
     env_home = os.environ.get("USERPROFILE")
     return Path(env_home) if env_home else Path.home()
+
+
+class _WIN_GUID(ctypes.Structure):
+    _fields_ = [
+        ("Data1", wintypes.DWORD),
+        ("Data2", wintypes.WORD),
+        ("Data3", wintypes.WORD),
+        ("Data4", ctypes.c_ubyte * 8),
+    ]
+
+
+def _resolve_known_user_folder(name: str, fallback_home: Path) -> Path:
+    """Resolve relocated Windows Known Folders (e.g. Downloads on D:\\ or OneDrive) cleanly."""
+    guid_str = _KNOWN_FOLDER_GUIDS.get(name)
+    if guid_str:
+        try:
+            guid = _WIN_GUID()
+            if ole32.IIDFromString(guid_str, ctypes.byref(guid)) == 0:
+                ppsz = ctypes.c_wchar_p()
+                hr = shell32.SHGetKnownFolderPath(ctypes.byref(guid), 0, None, ctypes.byref(ppsz))
+                if ppsz.value:
+                    val = str(ppsz.value)
+                    ole32.CoTaskMemFree(ppsz)
+                    if hr == 0 and val:
+                        p = Path(val)
+                        if p.exists():
+                            return p
+                elif ppsz:
+                    ole32.CoTaskMemFree(ppsz)
+        except Exception:
+            pass
+    return fallback_home / name
+
+
+def validate_custom_advisor_folder(raw_path: str) -> tuple[bool, Optional[Path], Optional[str]]:
+    """Validate a user-added folder/drive for read-only Storage Advisor scanning."""
+    cleaned = str(raw_path or "").strip().strip('"')
+    if not cleaned:
+        return False, None, "No folder path provided."
+    if any(ch in cleaned for ch in ("\x00", "\n", "\r")) or cleaned.startswith(("-", "/")):
+        return False, None, "Invalid folder path."
+    p = Path(cleaned)
+    if ".." in p.parts or not os.path.isabs(cleaned) or not p.drive:
+        return False, None, "Please select an existing local drive or folder path."
+    if not p.exists() or not p.is_dir():
+        return False, None, f"Folder does not exist: {cleaned}"
+    if is_reparse_or_symlink(p) or not _has_no_reparse_ancestors(p):
+        return False, None, "Symlinks and NTFS junctions are skipped for safety."
+    if is_app_protected_path(p) or is_sensitive_browser_path(p):
+        return False, None, "Application internal folders cannot be added."
+    low = str(p).lower().rstrip("\\")
+    for blocked in ("c:\\windows", "c:\\program files", "c:\\program files (x86)", "c:\\programdata"):
+        if low == blocked or low.startswith(blocked + "\\"):
+            return False, None, "System directories are managed via Installed Programs / Windows Settings."
+    return True, p, None
 
 
 def build_cache_folder_targets(
@@ -930,6 +993,7 @@ def run_storage_advisor_scan(
     large_file_min_bytes: int = DEFAULT_LARGE_FILE_MIN_BYTES,
     archive_min_bytes: int = DEFAULT_ARCHIVE_MIN_BYTES,
     dev_cache_min_bytes: int = DEFAULT_DEV_CACHE_MIN_BYTES,
+    custom_folders: Optional[Iterable[str | Path]] = None,
     programs_fn: Optional[Callable[[], list[dict[str, Any]]]] = None,
     recycle_bin_fn: Optional[Callable[[], dict[str, Any]]] = None,
     now_ts: Optional[float] = None,
@@ -943,13 +1007,23 @@ def run_storage_advisor_scan(
     resolved_temp = temp_dir if temp_dir is not None else (lad / "Temp")
     protected_roots = get_protected_app_roots()
 
-    user_roots = [
-        ("Downloads", home / "Downloads", 3, False),
-        ("Desktop", home / "Desktop", 2, False),
-        ("Videos", home / "Videos", 3, False),
-        ("Documents", home / "Documents", 3, False),
+    def kf(folder_name: str) -> Path:
+        return (home / folder_name) if user_profile is not None else _resolve_known_user_folder(folder_name, home)
+
+    user_roots: list[tuple[str, Path, int, bool]] = [
+        ("Downloads", kf("Downloads"), 3, False),
+        ("Desktop", kf("Desktop"), 2, False),
+        ("Videos", kf("Videos"), 3, False),
+        ("Documents", kf("Documents"), 3, False),
         ("User Temp", resolved_temp, 3, True),
     ]
+    seen_root_keys = {str(r[1]).lower() for r in user_roots}
+    for raw_custom in (custom_folders or ()):
+        ok, cpath, _ = validate_custom_advisor_folder(str(raw_custom))
+        if ok and cpath is not None and str(cpath).lower() not in seen_root_keys:
+            seen_root_keys.add(str(cpath).lower())
+            lbl = cpath.name or str(cpath).rstrip("\\")
+            user_roots.append((f"Custom ({lbl})", cpath, 4, False))
 
     file_items, file_folders, rep_a, inacc_a, temp_promoted_bytes = _scan_user_files_and_installers(
         user_roots,
@@ -1437,7 +1511,11 @@ class SandboxCleanerBackend:
         if not c2.exists():
             c2.write_bytes(b"D" * 65_536)
 
-    def scan(self) -> dict[str, Any]:
+    def scan(
+        self,
+        large_file_min_bytes: Optional[int] = None,
+        custom_folders: Optional[Iterable[str | Path]] = None,
+    ) -> dict[str, Any]:
         dummy_programs = [
             {
                 "id": _make_item_id("app", "sandbox_game"),
@@ -1489,13 +1567,19 @@ class SandboxCleanerBackend:
             "recycle_bin_size_bytes": 245 * 1024 * 1024,
             "recycle_bin_size_mb": 245.0,
         }
+        eff_large = (
+            large_file_min_bytes
+            if (large_file_min_bytes is not None and large_file_min_bytes != DEFAULT_LARGE_FILE_MIN_BYTES)
+            else 4 * 1024 * 1024
+        )
         res = run_storage_advisor_scan(
             local_app_data=self.lad_dir,
             user_profile=self.profile_dir,
             temp_dir=self.temp_dir,
-            large_file_min_bytes=4 * 1024 * 1024,
-            archive_min_bytes=4 * 1024 * 1024,
+            large_file_min_bytes=eff_large,
+            archive_min_bytes=min(eff_large, 4 * 1024 * 1024),
             dev_cache_min_bytes=1,
+            custom_folders=custom_folders,
             programs_fn=lambda: dummy_programs,
             recycle_bin_fn=lambda: mock_rbin,
             log_path=self.log_path,

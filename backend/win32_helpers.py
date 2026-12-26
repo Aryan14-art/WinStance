@@ -82,8 +82,8 @@ class MINMAXINFO(ctypes.Structure):
     ]
 
 # Single-instance synchronization
-MUTEX_NAME = "Local\\LaptopManagerMutex"
-SHOW_EVENT_NAME = "Local\\LaptopManagerShowEvent"
+MUTEX_NAME = "Local\\WinStanceMutex"
+SHOW_EVENT_NAME = "Local\\WinStanceShowEvent"
 _WEBVIEW2_CLIENT_GUID = "{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
 _WEBVIEW2_REG_PATHS = (
     (winreg.HKEY_LOCAL_MACHINE, rf"SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{_WEBVIEW2_CLIENT_GUID}"),

@@ -361,14 +361,14 @@ class UsageTrackerTests(unittest.TestCase):
         other_pid = own_pid + 9999
 
         own_exe, own_name = self.tracker.resolve_app_identity(
-            own_pid, "python.exe", r"C:\Laptop Manager\.venv\Scripts\python.exe"
+            own_pid, "python.exe", r"C:\WinStance\.venv\Scripts\python.exe"
         )
-        self.assertEqual(own_name, "Laptop Manager")
-        self.assertEqual(own_exe, "LaptopManager.exe")
+        self.assertEqual(own_name, "WinStance")
+        self.assertEqual(own_exe, "WinStance.exe")
 
         other_exe, other_name = self.tracker.resolve_app_identity(other_pid, "python.exe", "")
         self.assertEqual(other_exe, "python.exe")
-        self.assertNotEqual(other_name, "Laptop Manager")
+        self.assertNotEqual(other_name, "WinStance")
 
         sh_exe, sh_name = self.tracker.resolve_app_identity(other_pid + 1, "SearchHost.exe", "")
         self.assertEqual((sh_exe, sh_name), ("SearchHost.exe", "Windows Search"))
@@ -665,7 +665,7 @@ class UsageTrackerTests(unittest.TestCase):
         self.assertIsNone(by_d_brave["2026-12-06"]["video_seconds"])  # Not recorded pre-upgrade
         self.assertEqual(by_d_brave["2026-12-09"]["video_seconds"], 120)
 
-        lm_hist = tr.get_app_history("LaptopManager.exe", today_override=today)
+        lm_hist = tr.get_app_history("WinStance.exe", today_override=today)
         self.assertEqual(lm_hist["total_seconds"], 1595)
 
         # 7. API delegation smoke test
@@ -676,8 +676,10 @@ class UsageTrackerTests(unittest.TestCase):
 
         tel = TelemetrySampler(10)
         try:
-            api = LaptopManagerAPI(tel, tr, lambda: None, lambda: None)
-            with patch("backend.usage_tracker.date", _FrozenDate):
+            with patch.dict(os.environ, {"WINSTANCE_DATA_DIR": str(self.db_path.parent)}), patch(
+                "backend.usage_tracker.date", _FrozenDate
+            ):
+                api = LaptopManagerAPI(tel, tr, lambda: None, lambda: None)
                 self.assertEqual(api.get_usage_day("2026-12-05")["hourly_note"], "Hourly detail not recorded")
                 self.assertEqual(api.get_usage_week(-1)["tracked_days_count"], 2)
                 self.assertEqual(api.get_app_history("brave.exe")["days_used"], 2)
@@ -1092,6 +1094,39 @@ class UsageTrackerTests(unittest.TestCase):
         js = Path("ui/app.js").read_text(encoding="utf-8")
         self.assertIn("app-row-unattributed", js)
         self.assertIn("Time recorded while no app could be identified", js)
+
+    def test_configurable_idle_threshold_and_csv_export(self) -> None:
+        import csv
+
+        # 2-minute custom idle threshold triggers rollback at 120s instead of 300s
+        self.tracker.set_idle_threshold_minutes(2)
+        c = FakeClock(datetime(2026, 12, 10, 11, 0, 0))
+        self.tracker._clock_fn = c.now
+        self.tracker._prev_mono = None
+        self.tracker._prev_wall = None
+
+        # Active for 5 seconds, then idle for 125 seconds (>2m cutoff)
+        for sec in range(131):
+            idle = 0.0 if sec < 5 else float(sec - 4)
+            m, w = c.advance(1.0)
+            self.tracker.process_sample(
+                now_mono=m, now_wall=w, idle_sec=idle, locked=False, screen_off=False,
+                display_required=False, fg_exe="code.exe", fg_display="Visual Studio Code",
+                fg_minimized=False, smtc_sessions=(), slept_override=False,
+            )
+
+        dv = self.tracker.get_day_view("2026-12-10", today_override=date(2026, 12, 10))
+        self.assertLessEqual(dv["total_seconds"], 6)
+        self.assertGreaterEqual(dv["total_seconds"], 4)
+
+        csv_out = Path(self._tmpdir.name) / "usage_export.csv"
+        res = self.tracker.export_usage_csv(csv_out, today_override=date(2026, 12, 10))
+        self.assertTrue(res["ok"])
+        self.assertGreaterEqual(res["rows"], 1)
+        with csv_out.open("r", encoding="utf-8-sig") as fh:
+            rows = list(csv.DictReader(fh))
+        self.assertEqual(rows[0]["date"], "2026-12-10")
+        self.assertEqual(rows[0]["app_exe"], "code.exe")
 
 
 if __name__ == "__main__":

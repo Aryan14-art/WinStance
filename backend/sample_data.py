@@ -44,9 +44,9 @@ def get_stage1_dashboard() -> dict[str, Any]:
     today_uptime_min = today_row["uptime_minutes"]
 
     return {
-        "stage": "Stage 1 · Sample Data",
+        "stage": "v1.0.0 · Sample Data",
         "device": {
-            "model": "Windows Laptop",
+            "model": "Windows PC",
             "cpu": "System Processor",
             "gpu": "GPU",
             "ram": "16 GB RAM",
@@ -61,6 +61,9 @@ def get_stage1_dashboard() -> dict[str, Any]:
             "gpu_vram_gb": 1.1,
             "gpu_vram_total_gb": 4.0,
             "disk_pct": 6,
+            "net_down_mbps": 12.4,
+            "net_up_mbps": 2.1,
+            "net_adapter": "Wi-Fi",
             "cpu_temp": "Not available",
             "gpu_temp": "46 °C",
             "battery_pct": 84,
@@ -87,6 +90,8 @@ def get_stage1_dashboard() -> dict[str, Any]:
             "gpu_clock_mhz": 1125,
             "disk_read_mbps": 18.4,
             "disk_write_mbps": 6.2,
+            "net_down_history": [2.0, 4.5, 12.4],
+            "net_up_history": [0.4, 1.0, 2.1],
         },
         "usage": {
             "idle_threshold_min": 5,

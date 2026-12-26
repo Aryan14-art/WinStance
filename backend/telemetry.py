@@ -464,12 +464,12 @@ def _query_battery_ioctl() -> Optional[tuple[int, int]]:
         setupapi.SetupDiDestroyDeviceInfoList(ctypes.c_void_p(hdev))
 
 
-def get_nvidia_adapter_luid() -> Optional[str]:
-    """Return the Windows PDH LUID prefix ('luid_0xXXXXXXXX_0xXXXXXXXX') for the NVIDIA GPU."""
+def enumerate_dxgi_gpus() -> list[dict[str, Any]]:
+    """Enumerate all non-software hardware GPUs via dxgi.dll with LUID and DedicatedVideoMemory."""
     try:
         dxgi = ctypes.WinDLL("dxgi.dll")
     except OSError:
-        return None
+        return []
     dxgi.CreateDXGIFactory1.argtypes = [ctypes.POINTER(GUID), ctypes.POINTER(ctypes.c_void_p)]
     dxgi.CreateDXGIFactory1.restype = ctypes.c_long
 
@@ -479,7 +479,8 @@ def get_nvidia_adapter_luid() -> Optional[str]:
 
     factory = ctypes.c_void_p()
     if dxgi.CreateDXGIFactory1(ctypes.byref(_IID_IDXGIFACTORY1), ctypes.byref(factory)) != 0 or not factory.value:
-        return None
+        return []
+    adapters: list[dict[str, Any]] = []
     try:
         enum_adapters1 = _vtbl(
             factory.value, 12, ctypes.c_long, wintypes.UINT, ctypes.POINTER(ctypes.c_void_p)
@@ -496,23 +497,52 @@ def get_nvidia_adapter_luid() -> Optional[str]:
                 desc = _DXGI_ADAPTER_DESC1()
                 if get_desc1(adapter.value, ctypes.byref(desc)) == 0:
                     is_software = bool(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)
-                    name_low = str(desc.Description or "").lower()
-                    if not is_software and (desc.VendorId == NVIDIA_VENDOR_ID or "nvidia" in name_low):
+                    name = str(desc.Description or "").strip()
+                    if not is_software and "microsoft basic render" not in name.lower():
                         hi = desc.AdapterLuid.HighPart & 0xFFFFFFFF
                         lo = desc.AdapterLuid.LowPart & 0xFFFFFFFF
-                        return f"luid_0x{hi:08x}_0x{lo:08x}"
+                        adapters.append(
+                            {
+                                "name": name or "GPU",
+                                "vendor_id": int(desc.VendorId),
+                                "luid": f"luid_0x{hi:08x}_0x{lo:08x}",
+                                "vram_total_bytes": int(desc.DedicatedVideoMemory),
+                            }
+                        )
             finally:
                 _vtbl(adapter.value, 2, wintypes.ULONG)(adapter.value)
             idx += 1
-        return None
     except Exception:
-        return None
+        pass
     finally:
         if factory.value:
             try:
                 _vtbl(factory.value, 2, wintypes.ULONG)(factory.value)
             except Exception:
                 pass
+    return adapters
+
+
+def select_primary_gpu_adapter(adapters: Optional[list[dict[str, Any]]] = None) -> Optional[dict[str, Any]]:
+    """Select the primary hardware GPU (preferring discrete GPU / NVIDIA / highest DedicatedVideoMemory)."""
+    rows = enumerate_dxgi_gpus() if adapters is None else adapters
+    if not rows:
+        return None
+    return max(
+        rows,
+        key=lambda g: (
+            1 if int(g.get("vendor_id", 0)) == NVIDIA_VENDOR_ID else 0,
+            int(g.get("vram_total_bytes", 0)),
+        ),
+    )
+
+
+def get_nvidia_adapter_luid() -> Optional[str]:
+    """Return the Windows PDH LUID prefix ('luid_0xXXXXXXXX_0xXXXXXXXX') for the NVIDIA GPU."""
+    for g in enumerate_dxgi_gpus():
+        if int(g.get("vendor_id", 0)) == NVIDIA_VENDOR_ID or "nvidia" in str(g.get("name", "")).lower():
+            return str(g["luid"])
+    return None
 
 
 def _canonicalize_gpu_engine_type(raw_engtype: str) -> Optional[str]:
@@ -562,24 +592,58 @@ def aggregate_gpu_engine_utilization(
     return clamped, best_engine
 
 
-class _PdhMonitor:
-    """Reads PhysicalDisk(_Total), CPU % Processor Performance, and GPU Engine arrays via pdh.dll."""
+def extract_gpu_dedicated_usage_bytes(
+    samples: list[tuple[str, float]], target_luid: Optional[str]
+) -> Optional[int]:
+    """Extract Dedicated Usage bytes for the specified adapter LUID from PDH GPU Adapter Memory."""
+    if not target_luid or not samples:
+        return None
+    luid_token = target_luid.lower()
+    matched = False
+    total = 0.0
+    for instance_name, val in samples:
+        low = str(instance_name or "").lower()
+        if luid_token in low:
+            matched = True
+            total = max(total, max(0.0, float(val)))
+    return int(round(total)) if matched else None
 
-    def __init__(self, enable_gpu_engine: bool = True) -> None:
+
+class _PdhMonitor:
+    """Reads PhysicalDisk(_Total), CPU % Processor Performance, GPU Engine, and GPU Adapter Memory via pdh.dll."""
+
+    def __init__(self, enable_gpu_engine: bool = True, prefer_nvidia_only: bool = False) -> None:
         self.query = ctypes.c_void_p()
         self.c_disk_time = ctypes.c_void_p()
         self.c_disk_read = ctypes.c_void_p()
         self.c_disk_write = ctypes.c_void_p()
         self.c_cpu_perf = ctypes.c_void_p()
         self.c_gpu_engine = ctypes.c_void_p()
+        self.c_gpu_mem = ctypes.c_void_p()
         self.disk_available = False
         self.cpu_perf_available = False
         self.gpu_engine_available = False
+        self.gpu_mem_available = False
         self._enable_gpu_engine = bool(enable_gpu_engine)
-        self._nvidia_luid: Optional[str] = get_nvidia_adapter_luid() if self._enable_gpu_engine else None
+        self._prefer_nvidia_only = bool(prefer_nvidia_only)
+        self._gpu_adapter: Optional[dict[str, Any]] = None
+        self._gpu_luid: Optional[str] = self._resolve_target_luid() if self._enable_gpu_engine else None
+        self._nvidia_luid: Optional[str] = self._gpu_luid
+        self.last_gpu_mem_bytes: Optional[int] = None
         self._last_luid_refresh = time.monotonic()
         self._primed = False
         self._init_counters()
+
+    def _resolve_target_luid(self) -> Optional[str]:
+        if self._prefer_nvidia_only:
+            luid = get_nvidia_adapter_luid()
+            if luid:
+                return luid
+        adapter = select_primary_gpu_adapter()
+        if adapter:
+            self._gpu_adapter = adapter
+            return str(adapter["luid"])
+        return None
 
     def _init_counters(self) -> None:
         try:
@@ -601,6 +665,7 @@ class _PdhMonitor:
                 ctypes.byref(self.c_cpu_perf),
             )
             r5 = 1
+            r6 = 1
             if self._enable_gpu_engine:
                 r5 = pdh.PdhAddEnglishCounterW(
                     self.query,
@@ -608,10 +673,17 @@ class _PdhMonitor:
                     0,
                     ctypes.byref(self.c_gpu_engine),
                 )
+                r6 = pdh.PdhAddEnglishCounterW(
+                    self.query,
+                    r"\GPU Adapter Memory(*)\Dedicated Usage",
+                    0,
+                    ctypes.byref(self.c_gpu_mem),
+                )
             self.disk_available = r1 == 0 and r2 == 0 and r3 == 0
             self.cpu_perf_available = r4 == 0
             self.gpu_engine_available = self._enable_gpu_engine and (r5 == 0)
-            if self.disk_available or self.cpu_perf_available or self.gpu_engine_available:
+            self.gpu_mem_available = self._enable_gpu_engine and (r6 == 0)
+            if self.disk_available or self.cpu_perf_available or self.gpu_engine_available or self.gpu_mem_available:
                 pdh.PdhCollectQueryData(self.query)
             else:
                 self.close()
@@ -619,21 +691,22 @@ class _PdhMonitor:
             self.disk_available = False
             self.cpu_perf_available = False
             self.gpu_engine_available = False
+            self.gpu_mem_available = False
 
-    def _read_gpu_engine_array(self) -> Optional[list[tuple[str, float]]]:
-        if not self.gpu_engine_available or not self.c_gpu_engine.value:
+    def _read_counter_array(self, counter: ctypes.c_void_p) -> Optional[list[tuple[str, float]]]:
+        if not counter.value:
             return None
         for _ in range(3):
             buf_size = wintypes.DWORD(0)
             item_count = wintypes.DWORD(0)
             st = pdh.PdhGetFormattedCounterArrayW(
-                self.c_gpu_engine, PDH_FMT_DOUBLE, ctypes.byref(buf_size), ctypes.byref(item_count), None
+                counter, PDH_FMT_DOUBLE, ctypes.byref(buf_size), ctypes.byref(item_count), None
             )
             if (st & 0xFFFFFFFF) != PDH_MORE_DATA or buf_size.value == 0:
                 return None if st != 0 else []
             raw = (ctypes.c_ubyte * buf_size.value)()
             st2 = pdh.PdhGetFormattedCounterArrayW(
-                self.c_gpu_engine, PDH_FMT_DOUBLE, ctypes.byref(buf_size), ctypes.byref(item_count), raw
+                counter, PDH_FMT_DOUBLE, ctypes.byref(buf_size), ctypes.byref(item_count), raw
             )
             if (st2 & 0xFFFFFFFF) == PDH_MORE_DATA:
                 continue
@@ -648,14 +721,24 @@ class _PdhMonitor:
             return out
         return None
 
+    def _read_gpu_engine_array(self) -> Optional[list[tuple[str, float]]]:
+        if not self.gpu_engine_available:
+            return None
+        return self._read_counter_array(self.c_gpu_engine)
+
+    def _read_gpu_mem_array(self) -> Optional[list[tuple[str, float]]]:
+        if not self.gpu_mem_available:
+            return None
+        return self._read_counter_array(self.c_gpu_mem)
+
     def collect(
         self,
     ) -> tuple[Optional[tuple[float, float, float]], Optional[float], Optional[tuple[int, str]]]:
-        """Collect counters and return (disk_tuple_or_None, cpu_perf_or_None, gpu_pdh_tuple_or_None)."""
+        """Collect counters and return (disk_tuple, cpu_perf, gpu_pdh_tuple); stores last_gpu_mem_bytes."""
+        self.last_gpu_mem_bytes = None
         if not self.disk_available and not self.cpu_perf_available and not self.gpu_engine_available:
             return None, None, None
         if pdh.PdhCollectQueryData(self.query) != 0:
-            # Query can become invalid across driver resets/sleep; reopen cleanly on next cycle
             self.close()
             self._init_counters()
             self._primed = False
@@ -693,23 +776,32 @@ class _PdhMonitor:
 
         gpu_pdh: Optional[tuple[int, str]] = None
         if self.gpu_engine_available:
+            cur_luid = getattr(self, "_gpu_luid", None) or getattr(self, "_nvidia_luid", None)
             now_mono = time.monotonic()
-            if self._nvidia_luid is None or (now_mono - self._last_luid_refresh) >= 15.0:
-                new_luid = get_nvidia_adapter_luid()
+            if cur_luid is None or (now_mono - self._last_luid_refresh) >= 15.0:
+                new_luid = self._resolve_target_luid()
                 if new_luid:
+                    cur_luid = new_luid
+                    self._gpu_luid = new_luid
                     self._nvidia_luid = new_luid
                 self._last_luid_refresh = now_mono
 
             samples = self._read_gpu_engine_array()
             if samples is not None:
-                gpu_pdh = aggregate_gpu_engine_utilization(samples, self._nvidia_luid)
-                # If cached LUID disappeared (driver reset / sleep), refresh LUID once immediately
+                gpu_pdh = aggregate_gpu_engine_utilization(samples, cur_luid)
                 if gpu_pdh is None and samples:
-                    refreshed_luid = get_nvidia_adapter_luid()
-                    if refreshed_luid and refreshed_luid != self._nvidia_luid:
+                    refreshed_luid = self._resolve_target_luid()
+                    if refreshed_luid and refreshed_luid != cur_luid:
+                        cur_luid = refreshed_luid
+                        self._gpu_luid = refreshed_luid
                         self._nvidia_luid = refreshed_luid
                         self._last_luid_refresh = now_mono
-                        gpu_pdh = aggregate_gpu_engine_utilization(samples, self._nvidia_luid)
+                        gpu_pdh = aggregate_gpu_engine_utilization(samples, cur_luid)
+
+            if getattr(self, "gpu_mem_available", False):
+                mem_samples = self._read_gpu_mem_array()
+                if mem_samples is not None:
+                    self.last_gpu_mem_bytes = extract_gpu_dedicated_usage_bytes(mem_samples, cur_luid)
 
         return disk_vals, cpu_perf, gpu_pdh
 
@@ -723,6 +815,7 @@ class _PdhMonitor:
         self.disk_available = False
         self.cpu_perf_available = False
         self.gpu_engine_available = False
+        self.gpu_mem_available = False
 
 
 class TelemetrySampler:
@@ -738,6 +831,8 @@ class TelemetrySampler:
         self._ram_hist: deque[float] = deque(maxlen=history_seconds)
         self._gpu_hist: deque[float] = deque(maxlen=history_seconds)
         self._disk_hist: deque[float] = deque(maxlen=history_seconds)
+        self._net_down_hist: deque[float] = deque(maxlen=history_seconds)
+        self._net_up_hist: deque[float] = deque(maxlen=history_seconds)
 
         self._hw_info = _read_registry_hardware()
         self._ram_type: Optional[str] = None
@@ -746,10 +841,16 @@ class TelemetrySampler:
         self._nvml_ready = False
         self._gpu_handle: Any = None
         self._gpu_name = "GPU"
+        self._dxgi_gpu_cache: Optional[dict[str, Any]] = select_primary_gpu_adapter()
+        self._last_dxgi_ts = time.monotonic()
 
         self._pdh = _PdhMonitor()
         self._prev_disk_io = self._safe_psutil_disk_io()
         self._prev_disk_ts = time.monotonic()
+        self._prev_net_io = self._safe_psutil_net_io()
+        self._prev_net_ts = time.monotonic()
+        self._net_adapter_cache = "Network"
+        self._last_net_nic_ts = 0.0
 
         self._cpu_temp_str = "Not available"
         self._battery_health_str = "Not available"
@@ -791,16 +892,98 @@ class TelemetrySampler:
         except Exception:
             return None
 
-    def _read_gpu(self, pdh_gpu_pct: Optional[tuple[int, str]] = None) -> dict[str, Any]:
+    @staticmethod
+    def _safe_psutil_net_io() -> Any:
+        try:
+            return psutil.net_io_counters()
+        except Exception:
+            return None
+
+    def _detect_active_net_adapter(self) -> str:
+        try:
+            stats = psutil.net_if_stats()
+            pernic = psutil.net_io_counters(pernic=True)
+            best_name = "Network"
+            best_bytes = -1
+            for name, st in stats.items():
+                low = name.lower()
+                if not st.isup or "loopback" in low or "vethernet" in low or "isatap" in low or "teredo" in low:
+                    continue
+                cnt = pernic.get(name)
+                tot = (int(cnt.bytes_recv) + int(cnt.bytes_sent)) if cnt else 0
+                if tot > best_bytes:
+                    best_bytes = tot
+                    best_name = name
+            return best_name
+        except Exception:
+            return "Network"
+
+    def _read_network_activity(self) -> tuple[float, float, str]:
+        """Return (down_mbps, up_mbps, adapter_name) from psutil network deltas."""
+        now = time.monotonic()
+        if (now - self._last_net_nic_ts) >= 5.0:
+            self._net_adapter_cache = self._detect_active_net_adapter()
+            self._last_net_nic_ts = now
+
+        cur = self._safe_psutil_net_io()
+        dt = max(0.05, now - self._prev_net_ts)
+        down_mbps = 0.0
+        up_mbps = 0.0
+        if cur is not None and self._prev_net_io is not None:
+            recv_delta = max(0, int(cur.bytes_recv) - int(self._prev_net_io.bytes_recv))
+            sent_delta = max(0, int(cur.bytes_sent) - int(self._prev_net_io.bytes_sent))
+            down_mbps = round((recv_delta * 8.0) / (dt * 1_000_000.0), 1)
+            up_mbps = round((sent_delta * 8.0) / (dt * 1_000_000.0), 1)
+        if cur is not None:
+            self._prev_net_io = cur
+        self._prev_net_ts = now
+        return down_mbps, up_mbps, self._net_adapter_cache
+
+    def _read_gpu(
+        self,
+        pdh_gpu_pct: Optional[tuple[int, str]] = None,
+        pdh_gpu_mem_bytes: Optional[int] = None,
+    ) -> dict[str, Any]:
         if not self._nvml_ready:
             self._init_nvml()
         if not self._nvml_ready or self._gpu_handle is None or pynvml is None:
+            now_m = time.monotonic()
+            if self._dxgi_gpu_cache is None or (now_m - self._last_dxgi_ts) >= 30.0:
+                self._dxgi_gpu_cache = select_primary_gpu_adapter()
+                self._last_dxgi_ts = now_m
+            adapter = self._dxgi_gpu_cache
+            if adapter is not None:
+                vram_tot = round(max(0, int(adapter.get("vram_total_bytes") or 0)) / GIB, 1)
+                vram_used = (
+                    round(max(0, int(pdh_gpu_mem_bytes)) / GIB, 1)
+                    if pdh_gpu_mem_bytes is not None
+                    else 0.0
+                )
+                if pdh_gpu_pct is not None:
+                    pct = max(0, min(100, int(pdh_gpu_pct[0])))
+                    pct_src = "pdh"
+                    pct_tip = "Busiest GPU engine, like Task Manager"
+                else:
+                    pct = 0
+                    pct_src = "dxgi"
+                    pct_tip = "Windows GPU performance counters unavailable"
+                return {
+                    "available": True,
+                    "name": str(adapter.get("name") or "GPU"),
+                    "pct": pct,
+                    "pct_source": pct_src,
+                    "pct_tooltip": pct_tip,
+                    "vram_used_gb": vram_used,
+                    "vram_total_gb": vram_tot,
+                    "temp": "Not available",
+                    "clock_mhz": None,
+                }
             return {
                 "available": False,
                 "name": "GPU",
                 "pct": 0,
                 "pct_source": "none",
-                "pct_tooltip": "No NVIDIA GPU",
+                "pct_tooltip": "No hardware GPU detected",
                 "vram_used_gb": 0.0,
                 "vram_total_gb": 0.0,
                 "temp": "Not available",
@@ -911,7 +1094,7 @@ class TelemetrySampler:
             elif pct is not None and pct >= 99:
                 state = "Plugged in · Full"
             else:
-                state = "Plugged in · Not charging"
+                state = "Plugged in"
         else:
             if secs_left and secs_left > 0:
                 state = f"On battery · {_format_duration_hm(secs_left // 60)} left"
@@ -1049,7 +1232,7 @@ class TelemetrySampler:
 
     def _map_process_display_name(self, pid: int, name: str) -> str:
         if pid == self._own_pid:
-            return "Laptop Manager"
+            return "WinStance"
         if name.lower() in ("memcompression", "memory compression"):
             return "Memory Compression"
         return name
@@ -1176,6 +1359,7 @@ class TelemetrySampler:
         cpu_cores = f"{phys_cores}C / {log_cores}T" if phys_cores else f"{log_cores}T"
 
         pdh_disk, pdh_cpu_perf, pdh_gpu = self._pdh.collect()
+        pdh_gpu_mem = getattr(self._pdh, "last_gpu_mem_bytes", None)
         cpu_clock_label = self._resolve_cpu_clock_display(pdh_cpu_perf)
 
         vm = psutil.virtual_memory()
@@ -1184,9 +1368,10 @@ class TelemetrySampler:
         ram_total_gb = round(vm.total / GIB, 1)
         ram_label = f"{round(ram_total_gb)} GB {self._ram_type}" if self._ram_type else f"{round(ram_total_gb)} GB RAM"
 
-        gpu = self._read_gpu(pdh_gpu)
+        gpu = self._read_gpu(pdh_gpu, pdh_gpu_mem)
         disk_active, read_mbps, write_mbps = self._read_disk_activity(pdh_disk)
         disk_pct = round(disk_active)
+        net_down_mbps, net_up_mbps, net_adapter = self._read_network_activity()
 
         bat = self._read_battery_status()
         uptime_min = max(0, int((time.time() - psutil.boot_time()) // 60))
@@ -1212,6 +1397,8 @@ class TelemetrySampler:
             self._ram_hist.append(ram_pct)
             self._gpu_hist.append(gpu["pct"])
             self._disk_hist.append(disk_pct)
+            self._net_down_hist.append(net_down_mbps)
+            self._net_up_hist.append(net_up_mbps)
 
             self._latest_snapshot = {
                 "device": {
@@ -1234,6 +1421,9 @@ class TelemetrySampler:
                     "gpu_vram_total_gb": gpu["vram_total_gb"],
                     "disk_pct": disk_pct,
                     "disk_type": self._disk_type,
+                    "net_down_mbps": net_down_mbps,
+                    "net_up_mbps": net_up_mbps,
+                    "net_adapter": net_adapter,
                     "cpu_temp": self._cpu_temp_str,
                     "gpu_temp": gpu["temp"],
                     "battery_pct": bat["pct"],
@@ -1255,6 +1445,8 @@ class TelemetrySampler:
                     "ram_history": list(self._ram_hist),
                     "gpu_history": list(self._gpu_hist),
                     "disk_history": list(self._disk_hist),
+                    "net_down_history": list(self._net_down_hist),
+                    "net_up_history": list(self._net_up_hist),
                     "cpu_clock_label": cpu_clock_label,
                     "cpu_cores": cpu_cores,
                     "ram_type_label": self._ram_type or "System Memory",
@@ -1266,6 +1458,9 @@ class TelemetrySampler:
                     "disk_type": self._disk_type,
                     "disk_read_mbps": round(read_mbps, 1),
                     "disk_write_mbps": round(write_mbps, 1),
+                    "net_down_mbps": net_down_mbps,
+                    "net_up_mbps": net_up_mbps,
+                    "net_adapter": net_adapter,
                 },
                 "storage": {
                     "drives": drives,

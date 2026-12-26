@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from datetime import datetime
+import json
 from pathlib import Path
 import time
 from typing import Any, Callable, Optional
@@ -9,6 +11,7 @@ from typing import Any, Callable, Optional
 from backend.cleaner import (
     DEFAULT_PAGE_SIZE,
     SandboxCleanerBackend,
+    _resolve_known_user_folder,
     compute_advisor_summary,
     detect_running_browsers,
     detect_running_installers,
@@ -20,15 +23,24 @@ from backend.cleaner import (
     query_recycle_bin_summary,
     read_cleaner_log,
     run_storage_advisor_scan,
+    validate_custom_advisor_folder,
 )
-from backend.config import save_settings
+from backend.config import (
+    APP_VERSION,
+    VALID_IDLE_MINUTES,
+    VALID_LARGE_FILE_MBS,
+    VALID_THEMES,
+    default_settings,
+    load_settings,
+    save_settings,
+)
 from backend.sample_data import get_stage1_dashboard
 from backend.startup import is_startup_enabled, set_startup_enabled
 from backend.telemetry import TelemetrySampler
 from backend.usage_tracker import UsageTracker
 
 
-class LaptopManagerAPI:
+class WinStanceAPI:
     """Methods callable from window.pywebview.api in JavaScript."""
 
     def __init__(
@@ -41,6 +53,7 @@ class LaptopManagerAPI:
         on_is_maximized: Optional[Callable[[], bool]] = None,
         on_start_drag: Optional[Callable[[], None]] = None,
         on_start_resize: Optional[Callable[[int], None]] = None,
+        on_pick_folder: Optional[Callable[[], Optional[str]]] = None,
         sandbox_cleaner: Optional[SandboxCleanerBackend] = None,
     ) -> None:
         self._telemetry = telemetry
@@ -51,15 +64,54 @@ class LaptopManagerAPI:
         self._on_is_maximized = on_is_maximized or (lambda: False)
         self._on_start_drag = on_start_drag or (lambda: None)
         self._on_start_resize = on_start_resize or (lambda _ht: None)
+        self._on_pick_folder = on_pick_folder or (lambda: None)
         self._sandbox_cleaner = sandbox_cleaner
         self._last_cleaner_full: Optional[dict[str, Any]] = None
-        self._dismissed_ids: set[str] = set()
         self._last_prune_ts: float = 0.0
         self._initial_rbin: Optional[dict[str, Any]] = (
             {"recycle_bin_count": 4, "recycle_bin_size_bytes": 245 * 1024 * 1024, "recycle_bin_size_mb": 245.0}
             if sandbox_cleaner is not None
             else None
         )
+        cfg = self._load_active_settings()
+        self._dismissed_ids: set[str] = {str(x) for x in (cfg.get("ignored_advisor_ids") or []) if x}
+        self._ignored_labels: dict[str, str] = {
+            str(k): str(v) for k, v in (cfg.get("ignored_advisor_labels") or {}).items()
+        }
+        try:
+            self._usage.set_idle_threshold_minutes(int(cfg.get("idle_threshold_min") or 5))
+        except Exception:
+            pass
+
+    def _sandbox_settings_path(self) -> Optional[Path]:
+        if self._sandbox_cleaner is None:
+            return None
+        return self._sandbox_cleaner.root / "sandbox_settings.json"
+
+    def _load_active_settings(self) -> dict[str, Any]:
+        sb_path = self._sandbox_settings_path()
+        if sb_path is not None:
+            base = default_settings()
+            if sb_path.exists():
+                try:
+                    raw = json.loads(sb_path.read_text(encoding="utf-8"))
+                    if isinstance(raw, dict):
+                        for k in base:
+                            if k in raw:
+                                base[k] = raw[k]
+                except (OSError, json.JSONDecodeError):
+                    pass
+            return base
+        return load_settings()
+
+    def _save_active_settings(self, updates: dict[str, Any]) -> dict[str, Any]:
+        sb_path = self._sandbox_settings_path()
+        if sb_path is not None:
+            cur = self._load_active_settings()
+            cur.update(updates)
+            sb_path.write_text(json.dumps(cur, indent=2), encoding="utf-8")
+            return cur
+        return save_settings(updates)
 
     def _build_cleaner_view(
         self,
@@ -163,8 +215,9 @@ class LaptopManagerAPI:
         live = self._telemetry.get_snapshot()
         usage = self._usage.get_usage_snapshot()
 
+        cfg = self._load_active_settings()
         data["stage"] = (
-            "v0.9.0 · Sandbox" if self._sandbox_cleaner is not None else "v0.9.0"
+            f"{APP_VERSION} · Sandbox" if self._sandbox_cleaner is not None else APP_VERSION
         )
         if live:
             data["device"] = live["device"]
@@ -181,16 +234,34 @@ class LaptopManagerAPI:
         data["settings"] = {
             "start_with_windows": is_startup_enabled(),
             "startup_wired": True,
+            "theme": cfg.get("theme") if cfg.get("theme") in VALID_THEMES else "dark",
+            "idle_threshold_min": int(cfg.get("idle_threshold_min") or 5),
+            "advisor_large_file_mb": int(cfg.get("advisor_large_file_mb") or 50),
+            "advisor_custom_folders": list(cfg.get("advisor_custom_folders") or []),
+            "ignored_advisor_count": len(self._dismissed_ids),
+            "ignored_advisor_items": [
+                {"id": iid, "label": self._ignored_labels.get(iid, iid)}
+                for iid in sorted(self._dismissed_ids)
+            ],
         }
         return data
 
     def scan_cleaner(self, page_size: int = DEFAULT_PAGE_SIZE) -> dict[str, Any]:
-        """Run a read-only Storage Advisor scan across installers, large files, caches, apps, and Recycle Bin."""
-        self._dismissed_ids.clear()
+        """Run a read-only Storage Advisor scan across installers, large files, caches, apps, and custom folders."""
+        cfg = self._load_active_settings()
+        large_mb = int(cfg.get("advisor_large_file_mb") or 50)
+        custom_folders = list(cfg.get("advisor_custom_folders") or [])
         if self._sandbox_cleaner is not None:
-            self._last_cleaner_full = self._sandbox_cleaner.scan()
+            self._last_cleaner_full = self._sandbox_cleaner.scan(
+                large_file_min_bytes=large_mb * 1024 * 1024,
+                custom_folders=custom_folders,
+            )
         else:
-            self._last_cleaner_full = run_storage_advisor_scan()
+            self._last_cleaner_full = run_storage_advisor_scan(
+                large_file_min_bytes=large_mb * 1024 * 1024,
+                archive_min_bytes=min(large_mb, 25) * 1024 * 1024,
+                custom_folders=custom_folders,
+            )
         self._last_prune_ts = time.monotonic()
         return self._build_cleaner_view(page=1, page_size=page_size)
 
@@ -265,9 +336,20 @@ class LaptopManagerAPI:
         min_size_mb: float = 0,
         sort_by: str = "size_desc",
     ) -> dict[str, Any]:
-        """Hide one suggestion for this session and recalculate reclaimable totals."""
+        """Hide one suggestion persistently across sessions and recalculate reclaimable totals."""
         if item_id:
-            self._dismissed_ids.add(str(item_id))
+            iid = str(item_id)
+            self._dismissed_ids.add(iid)
+            if self._last_cleaner_full:
+                match = next((it for it in self._last_cleaner_full["items"] if it.get("id") == iid), None)
+                if match:
+                    self._ignored_labels[iid] = str(match.get("name") or match.get("path") or iid)
+            self._save_active_settings(
+                {
+                    "ignored_advisor_ids": sorted(self._dismissed_ids),
+                    "ignored_advisor_labels": self._ignored_labels,
+                }
+            )
         return self._build_cleaner_view(
             page=page,
             page_size=page_size,
@@ -288,8 +370,10 @@ class LaptopManagerAPI:
         min_size_mb: float = 0,
         sort_by: str = "size_desc",
     ) -> dict[str, Any]:
-        """Restore all session-dismissed suggestions."""
+        """Restore all persistently ignored suggestions."""
         self._dismissed_ids.clear()
+        self._ignored_labels.clear()
+        self._save_active_settings({"ignored_advisor_ids": [], "ignored_advisor_labels": {}})
         return self._build_cleaner_view(
             page=page,
             page_size=page_size,
@@ -299,6 +383,45 @@ class LaptopManagerAPI:
             min_size_mb=float(min_size_mb or 0),
             sort_by=sort_by or "size_desc",
         )
+
+    def set_advisor_large_file_mb(self, min_mb: int) -> dict[str, Any]:
+        """Persist large-file threshold (25/50/100/250 MB) and re-scan if already scanned."""
+        val = int(min_mb) if int(min_mb) in VALID_LARGE_FILE_MBS else 50
+        self._save_active_settings({"advisor_large_file_mb": val})
+        cleaner = self.scan_cleaner() if self._last_cleaner_full is not None else self._build_cleaner_view()
+        return {"ok": True, "advisor_large_file_mb": val, "cleaner": cleaner}
+
+    def add_advisor_custom_folder(self, raw_path: str) -> dict[str, Any]:
+        """Validate and save a user custom folder/drive for Storage Advisor scans."""
+        ok, norm_path, err = validate_custom_advisor_folder(raw_path)
+        if not ok or norm_path is None:
+            return {"ok": False, "error": err or "Invalid folder."}
+        cfg = self._load_active_settings()
+        folders = list(cfg.get("advisor_custom_folders") or [])
+        norm_str = str(norm_path)
+        if all(f.lower() != norm_str.lower() for f in folders):
+            folders.append(norm_str)
+            self._save_active_settings({"advisor_custom_folders": folders})
+        cleaner = self.scan_cleaner() if self._last_cleaner_full is not None else self._build_cleaner_view()
+        return {"ok": True, "advisor_custom_folders": folders, "added": norm_str, "cleaner": cleaner}
+
+    def remove_advisor_custom_folder(self, raw_path: str) -> dict[str, Any]:
+        """Remove a custom folder from Storage Advisor scans."""
+        target = str(raw_path or "").strip().lower()
+        cfg = self._load_active_settings()
+        folders = [f for f in (cfg.get("advisor_custom_folders") or []) if str(f).lower() != target]
+        self._save_active_settings({"advisor_custom_folders": folders})
+        cleaner = self.scan_cleaner() if self._last_cleaner_full is not None else self._build_cleaner_view()
+        return {"ok": True, "advisor_custom_folders": folders, "cleaner": cleaner}
+
+    def pick_advisor_custom_folder(self) -> dict[str, Any]:
+        """Open native Windows folder picker dialog to add a custom scan folder."""
+        if self._sandbox_cleaner is not None:
+            return self.add_advisor_custom_folder(str(self._sandbox_cleaner.desktop_dir))
+        chosen = self._on_pick_folder()
+        if not chosen:
+            return {"ok": False, "cancelled": True}
+        return self.add_advisor_custom_folder(chosen)
 
     def open_in_explorer(self, target_path: str) -> dict[str, Any]:
         """Validate path and open File Explorer selecting that file or opening that folder."""
@@ -370,12 +493,41 @@ class LaptopManagerAPI:
         """Hide the main window to the system tray without stopping background tracking."""
         self._on_hide_to_tray()
 
+    def set_theme(self, theme_name: str) -> dict[str, Any]:
+        """Persist and return selected UI theme ('dark', 'light', or 'high_contrast')."""
+        chosen = str(theme_name or "").strip().lower()
+        if chosen not in VALID_THEMES:
+            chosen = "dark"
+        self._save_active_settings({"theme": chosen})
+        return {"ok": True, "theme": chosen}
+
+    def set_idle_threshold_min(self, minutes: int) -> dict[str, Any]:
+        """Persist and apply configurable idle detection timeout (2, 5, 10, or 15 min)."""
+        raw = int(minutes)
+        chosen = raw if raw in VALID_IDLE_MINUTES else 5
+        applied = self._usage.set_idle_threshold_minutes(chosen)
+        self._save_active_settings({"idle_threshold_min": applied})
+        return {"ok": True, "idle_threshold_min": applied}
+
+    def export_usage_csv(self) -> dict[str, Any]:
+        """Export recorded daily and per-app screen-time history to a local CSV file."""
+        if self._sandbox_cleaner is not None:
+            dest_dir = self._sandbox_cleaner.downloads_dir
+        else:
+            dest_dir = _resolve_known_user_folder("Downloads", Path.home())
+        stamp = datetime.now().strftime("%Y-%m-%d_%H%M%S")
+        out_path = dest_dir / f"WinStance_Usage_{stamp}.csv"
+        return self._usage.export_usage_csv(out_path)
+
     def set_start_with_windows(self, enabled: bool) -> dict[str, Any]:
         """Enable or disable HKCU Run startup registration and persist locally."""
         actual, note = set_startup_enabled(bool(enabled))
-        save_settings({"start_with_windows": actual})
+        self._save_active_settings({"start_with_windows": actual})
         return {
             "ok": actual == bool(enabled),
             "start_with_windows": actual,
             "note": note,
         }
+
+
+LaptopManagerAPI = WinStanceAPI

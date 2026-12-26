@@ -1,15 +1,19 @@
 # -*- mode: python ; coding: utf-8 -*-
+import os
 from PyInstaller.utils.hooks import collect_all
 
-datas = [('C:/Laptop Manager/ui', 'ui'), ('C:/Laptop Manager/assets', 'assets')]
+ROOT_DIR = SPECPATH
+datas = [(os.path.join(ROOT_DIR, 'ui'), 'ui'), (os.path.join(ROOT_DIR, 'assets'), 'assets')]
 binaries = []
 hiddenimports = ['pystray._win32', 'clr_loader', 'pythonnet', 'pynvml']
 tmp_ret = collect_all('webview')
-datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
+datas += tmp_ret[0]
+binaries += tmp_ret[1]
+hiddenimports += tmp_ret[2]
 
 
 a = Analysis(
-    ['C:/Laptop Manager/main.py'],
+    [os.path.join(ROOT_DIR, 'main.py')],
     pathex=[],
     binaries=binaries,
     datas=datas,
@@ -28,7 +32,7 @@ exe = EXE(
     a.scripts,
     [],
     exclude_binaries=True,
-    name='LaptopManager',
+    name='WinStance',
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
@@ -39,7 +43,7 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
-    icon=['C:/Laptop Manager/assets/app.ico'],
+    icon=[os.path.join(ROOT_DIR, 'assets', 'app.ico')],
 )
 coll = COLLECT(
     exe,
@@ -48,5 +52,5 @@ coll = COLLECT(
     strip=False,
     upx=True,
     upx_exclude=[],
-    name='LaptopManager',
+    name='WinStance',
 )

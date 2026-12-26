@@ -266,6 +266,55 @@ class StorageAdvisorBehaviorTests(unittest.TestCase):
             tel.stop()
             usg.stop()
 
+    def test_persistent_ignore_custom_folder_threshold_theme_and_export(self) -> None:
+        from backend.api import WinStanceAPI
+
+        sandbox = SandboxCleanerBackend(self.root / "test_sandbox_v1")
+        custom_dir = self.root / "CustomGames"
+        custom_dir.mkdir(parents=True, exist_ok=True)
+        (custom_dir / "huge_archive.zip").write_bytes(b"Z" * (30 * 1024 * 1024))
+
+        tmp_db = self.root / "usage_v1.db"
+        tel = TelemetrySampler(10)
+        usg = UsageTracker(db_path=tmp_db, seed_boot_uptime=False)
+        try:
+            api = WinStanceAPI(tel, usg, lambda: None, lambda: None, sandbox_cleaner=sandbox)
+            # Persistent ignore + restart API with same sandbox settings
+            scanned = api.scan_cleaner()
+            first = scanned["items"][0]
+            api.dismiss_advisor_item(first["id"])
+
+            api2 = WinStanceAPI(tel, usg, lambda: None, lambda: None, sandbox_cleaner=sandbox)
+            dash2 = api2.get_dashboard_state()
+            self.assertEqual(dash2["settings"]["ignored_advisor_count"], 1)
+            scanned2 = api2.scan_cleaner()
+            self.assertFalse(any(it["id"] == first["id"] for it in scanned2["items"]))
+
+            # Restore ignored persists clearing
+            restored = api2.restore_dismissed_advisor_items()
+            self.assertTrue(any(it["id"] == first["id"] for it in restored["items"]))
+
+            # Custom folder scanning + validation
+            bad_add = api2.add_advisor_custom_folder("C:\\Windows\\System32")
+            self.assertFalse(bad_add["ok"])
+            ok_add = api2.add_advisor_custom_folder(str(custom_dir))
+            self.assertTrue(ok_add["ok"])
+            self.assertTrue(any(it["name"] == "huge_archive.zip" for it in ok_add["cleaner"]["items"]))
+
+            # Threshold change + Theme + Idle + CSV export in sandbox
+            th_res = api2.set_advisor_large_file_mb(25)
+            self.assertTrue(th_res["ok"])
+            self.assertEqual(th_res["advisor_large_file_mb"], 25)
+            self.assertEqual(api2.set_theme("light")["theme"], "light")
+            self.assertEqual(api2.set_idle_threshold_min(10)["idle_threshold_min"], 10)
+            csv_res = api2.export_usage_csv()
+            self.assertTrue(csv_res["ok"])
+            self.assertTrue(Path(csv_res["path"]).exists())
+            self.assertEqual(Path(csv_res["path"]).parent, sandbox.downloads_dir)
+        finally:
+            tel.stop()
+            usg.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

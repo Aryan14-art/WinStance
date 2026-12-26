@@ -537,6 +537,74 @@ function renderSparkline(svgId, values) {
   `;
 }
 
+const THEME_ORDER = ["dark", "light", "high_contrast"];
+const THEME_LABELS = {
+  dark: "Dark",
+  light: "Light",
+  high_contrast: "High Contrast",
+};
+let currentTheme = "dark";
+
+function applyTheme(themeName) {
+  const chosen = THEME_ORDER.includes(themeName) ? themeName : "dark";
+  currentTheme = chosen;
+  if (chosen === "dark") {
+    delete document.documentElement.dataset.theme;
+  } else {
+    document.documentElement.dataset.theme = chosen;
+  }
+  const btn = document.getElementById("btn-theme-cycle");
+  if (btn) {
+    const lbl = THEME_LABELS[chosen] || "Dark";
+    btn.title = `Theme: ${lbl} (click to switch Dark / Light / High Contrast)`;
+    btn.setAttribute("aria-label", `Switch theme (current: ${lbl})`);
+  }
+}
+
+function renderNetworkDualChart(downValues, upValues) {
+  const svg = document.getElementById("chart-net");
+  if (!svg) return;
+  const downs = Array.isArray(downValues) && downValues.length ? downValues : [0];
+  const ups = Array.isArray(upValues) && upValues.length ? upValues : [0];
+  const peak = Math.max(10, ...downs.map(Number), ...ups.map(Number));
+  const niceMax = peak <= 10 ? 10 : peak <= 50 ? 50 : peak <= 100 ? 100 : Math.ceil(peak / 50) * 50;
+  const ymaxEl = document.getElementById("perf-net-ymax");
+  const ymidEl = document.getElementById("perf-net-ymid");
+  if (ymaxEl) ymaxEl.textContent = `${niceMax}M`;
+  if (ymidEl) ymidEl.textContent = `${Math.round(niceMax / 2)}M`;
+
+  const w = 300;
+  const h = 100;
+  const toPts = (arr) => {
+    const s = arr.length === 1 ? [arr[0], arr[0]] : arr;
+    const maxIdx = Math.max(s.length - 1, 59);
+    return s.map((v, i) => {
+      const x = w - ((s.length - 1 - i) / maxIdx) * w;
+      const y = h - (Math.max(0, Math.min(niceMax, Number(v) || 0)) / niceMax) * h;
+      return [x, y];
+    });
+  };
+  const dPts = toPts(downs);
+  const uPts = toPts(ups);
+  const startX = dPts[0][0].toFixed(1);
+  const dLine = dPts.map(([x, y], i) => `${i === 0 ? "M" : "L"}${x.toFixed(1)},${y.toFixed(1)}`).join(" ");
+  const uLine = uPts.map(([x, y], i) => `${i === 0 ? "M" : "L"}${x.toFixed(1)},${y.toFixed(1)}`).join(" ");
+  const dArea = `${dLine} L${w},${h} L${startX},${h} Z`;
+
+  svg.innerHTML = `
+    <defs>
+      <linearGradient id="net-down-grad" x1="0" y1="0" x2="0" y2="1">
+        <stop offset="0%" stop-color="#FF3B52" stop-opacity="0.30" />
+        <stop offset="100%" stop-color="#FF3B52" stop-opacity="0.02" />
+      </linearGradient>
+    </defs>
+    ${buildChartGridLines(w, h)}
+    <path d="${dArea}" fill="url(#net-down-grad)" />
+    <path d="${uLine}" fill="none" stroke="#A6A8AD" stroke-width="1.6" vector-effect="non-scaling-stroke" stroke-dasharray="4 3" stroke-linecap="round" />
+    <path d="${dLine}" fill="none" stroke="#FF3B52" stroke-width="2" vector-effect="non-scaling-stroke" stroke-linecap="round" stroke-linejoin="round" />
+  `;
+}
+
 function renderOverviewDualChart(cpuValues, ramValues) {
   const svg = document.getElementById("chart-overview-dual");
   if (!svg || !cpuValues?.length || !ramValues?.length) return;
@@ -628,7 +696,18 @@ function renderOverview(data) {
   devSpecsEl.textContent = specsStr;
   devSpecsEl.title = specsStr;
 
+  if (data.settings?.theme && data.settings.theme !== currentTheme) {
+    applyTheme(data.settings.theme);
+  }
   document.getElementById("toggle-startup").checked = Boolean(data.settings?.start_with_windows);
+  const idleSel = document.getElementById("usg-idle-select");
+  if (idleSel && data.usage?.idle_threshold_min) {
+    idleSel.value = String(data.usage.idle_threshold_min);
+  }
+  const threshSel = document.getElementById("advisor-threshold-select");
+  if (threshSel && data.settings?.advisor_large_file_mb) {
+    threshSel.value = String(data.settings.advisor_large_file_mb);
+  }
 
   document.getElementById("ov-cpu-pct").textContent = `${ov.cpu_pct}%`;
   setRingGauge("ring-cpu", ov.cpu_pct);
@@ -656,10 +735,10 @@ function renderOverview(data) {
     document.getElementById("ov-gpu-temp").textContent = `Temp: ${ov.gpu_temp}`;
   } else {
     ovGpuValEl.textContent = "Not available";
-    ovGpuValEl.title = "No NVIDIA GPU";
+    ovGpuValEl.title = "No hardware GPU detected";
     ovGpuValEl.classList.add("value-na");
     setRingGauge("ring-gpu", 0);
-    document.getElementById("ov-gpu-temp").textContent = "No NVIDIA GPU";
+    document.getElementById("ov-gpu-temp").textContent = "No hardware GPU";
   }
 
   document.getElementById("ov-disk-sub").textContent = `${ov.disk_type || "Disk"} activity`;
@@ -667,21 +746,54 @@ function renderOverview(data) {
   setRingGauge("ring-disk", ov.disk_pct);
 
   const hasBat = ov.battery_pct !== null && ov.battery_pct !== undefined;
+  const batNetLabel = document.getElementById("ov-bat-or-net-label");
   const ovBatEl = document.getElementById("ov-battery-pct");
-  ovBatEl.textContent = hasBat ? `${ov.battery_pct}%` : "Not available";
-  ovBatEl.classList.toggle("value-na", !hasBat);
-  document.getElementById("ov-battery-state").textContent = ov.battery_state || "No battery detected";
-  document.getElementById("ov-battery-health").textContent = `Health: ${ov.battery_health}`;
+  const ovBatStateEl = document.getElementById("ov-battery-state");
+  const ovBatHealthEl = document.getElementById("ov-battery-health");
+  if (hasBat) {
+    if (batNetLabel) batNetLabel.textContent = "Battery";
+    ovBatEl.textContent = `${ov.battery_pct}%`;
+    ovBatEl.classList.remove("value-na");
+    ovBatStateEl.textContent = ov.battery_state || "Plugged in";
+    ovBatHealthEl.textContent = `Health: ${ov.battery_health}`;
+  } else {
+    if (batNetLabel) batNetLabel.textContent = "Network";
+    const downMbps = Number(ov.net_down_mbps ?? 0).toFixed(1);
+    const upMbps = Number(ov.net_up_mbps ?? 0).toFixed(1);
+    ovBatEl.textContent = `↓ ${downMbps} Mbps`;
+    ovBatEl.classList.remove("value-na");
+    ovBatStateEl.textContent = `Upload: ↑ ${upMbps} Mbps`;
+    ovBatHealthEl.textContent = `Adapter: ${ov.net_adapter || "Network"}`;
+  }
 
   document.getElementById("ov-screen-time").textContent =
     formatDuration(ov.screen_time_today_sec, ov.screen_time_today_min);
   document.getElementById("ov-uptime").textContent = `Windows uptime: ${formatMinutes(ov.uptime_today_min)}`;
+  const screenMetaEl = document.getElementById("ov-screen-meta");
+  if (screenMetaEl && data.usage?.idle_threshold_min) {
+    screenMetaEl.textContent = `Excludes idle (≥${data.usage.idle_threshold_min}m), locked & sleep`;
+  }
 
   const drv = ov.primary_drive;
   document.getElementById("ov-drive-label").textContent = `Primary Drive (${drv.letter})`;
   document.getElementById("ov-drive-free").textContent = `${drv.free_gb} GB free`;
   document.getElementById("ov-drive-used").textContent = `${drv.used_gb} GB used of ${drv.total_gb} GB`;
   document.getElementById("ov-drive-bar").style.width = `${drv.used_pct}%`;
+  const drvAlertEl = document.getElementById("ov-drive-alert");
+  if (drvAlertEl) {
+    const usedP = Number(drv.used_pct || 0);
+    if (usedP >= 95) {
+      drvAlertEl.textContent = "Critical (<5% free)";
+      drvAlertEl.classList.add("critical");
+      drvAlertEl.classList.remove("hidden");
+    } else if (usedP >= 90) {
+      drvAlertEl.textContent = "Low space";
+      drvAlertEl.classList.remove("critical");
+      drvAlertEl.classList.remove("hidden");
+    } else {
+      drvAlertEl.classList.add("hidden");
+    }
+  }
 
   document.getElementById("ov-chart-window").textContent = perf.window_label || "Last 60 seconds";
   document.getElementById("ov-chart-cpu-now").textContent = `${ov.cpu_pct}%`;
@@ -713,21 +825,32 @@ function renderPerformance(data) {
     ? ov.gpu_pct_tooltip ||
       (ov.gpu_pct_source === "pdh"
         ? "Busiest GPU engine, like Task Manager"
-        : "NVML fallback (Windows GPU counters unavailable)")
-    : "No NVIDIA GPU";
+        : ov.gpu_pct_source === "dxgi"
+          ? "Windows GPU performance counters unavailable"
+          : "NVML fallback (Windows GPU counters unavailable)")
+    : "No hardware GPU detected";
   perfGpuValEl.classList.toggle("value-na", !gpuAvailable);
   const clockPart = perf.gpu_clock_mhz !== null && perf.gpu_clock_mhz !== undefined
     ? ` · ${perf.gpu_clock_mhz} MHz`
     : "";
   document.getElementById("perf-gpu-meta").textContent = gpuAvailable
     ? `${ov.gpu_vram_gb} / ${ov.gpu_vram_total_gb} GB VRAM${clockPart}`
-    : "NVIDIA GPU telemetry not available";
+    : "Hardware GPU telemetry not available";
   document.getElementById("perf-gpu-temp").textContent = gpuAvailable ? ov.gpu_temp : "Not available";
 
   document.getElementById("perf-disk-val").textContent = `${ov.disk_pct}%`;
   document.getElementById("perf-disk-meta").textContent =
     `R ${perf.disk_read_mbps} MB/s · W ${perf.disk_write_mbps} MB/s`;
   document.getElementById("perf-disk-badge").textContent = `${perf.disk_type || "Disk"} · Active time`;
+
+  const netDown = Number(perf.net_down_mbps ?? ov.net_down_mbps ?? 0).toFixed(1);
+  const netUp = Number(perf.net_up_mbps ?? ov.net_up_mbps ?? 0).toFixed(1);
+  const perfNetVal = document.getElementById("perf-net-val");
+  const perfNetMeta = document.getElementById("perf-net-meta");
+  const perfNetBadge = document.getElementById("perf-net-badge");
+  if (perfNetVal) perfNetVal.textContent = `↓ ${netDown} Mbps`;
+  if (perfNetMeta) perfNetMeta.textContent = `↑ ${netUp} Mbps upload`;
+  if (perfNetBadge) perfNetBadge.textContent = perf.net_adapter || ov.net_adapter || "Network";
 
   document.querySelectorAll(".perf-window-label").forEach((el) => {
     el.textContent = perf.window_label || "Last 60 seconds";
@@ -737,6 +860,7 @@ function renderPerformance(data) {
   renderSparkline("chart-ram", perf.ram_history);
   renderSparkline("chart-gpu", perf.gpu_history);
   renderSparkline("chart-disk", perf.disk_history);
+  renderNetworkDualChart(perf.net_down_history, perf.net_up_history);
 }
 
 function renderUsage(data) {
@@ -826,6 +950,13 @@ function renderStorage(data) {
     .map(
       (d) => {
         const freePct = Math.max(0, 100 - (Number(d.used_pct) || 0));
+        const usedP = Number(d.used_pct) || 0;
+        const alertBadge =
+          usedP >= 95
+            ? `<span class="badge-warn-inline critical">Critical (&lt;5% free)</span>`
+            : usedP >= 90
+              ? `<span class="badge-warn-inline">Low space</span>`
+              : "";
         return `
       <div class="card drive-card">
         <div class="drive-top">
@@ -833,7 +964,10 @@ function renderStorage(data) {
             <div class="drive-title">${escapeHtml(d.letter)} ${escapeHtml(d.label)}</div>
             <div class="muted small">${escapeHtml(d.fs)} Volume</div>
           </div>
-          <span class="badge-accent">${d.used_pct.toFixed(0)}% used</span>
+          <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap; justify-content:flex-end;">
+            ${alertBadge}
+            <span class="badge-accent">${d.used_pct.toFixed(0)}% used</span>
+          </div>
         </div>
         <div class="drive-visual-row">
           ${buildDonutSvg(d.used_pct)}
@@ -1069,6 +1203,36 @@ function renderInstallerWarning(cleaner) {
 }
 
 function renderScannedFoldersModal(cleaner) {
+  const customWrap = document.getElementById("custom-folders-section");
+  const customFolders = state?.settings?.advisor_custom_folders || [];
+  if (customWrap) {
+    if (customFolders.length) {
+      customWrap.innerHTML = customFolders
+        .map(
+          (cf) => `
+          <span class="custom-folder-chip">
+            <span title="${escapeHtml(cf)}">Custom: ${escapeHtml(cf)}</span>
+            <button type="button" class="custom-folder-remove" data-remove-custom="${escapeHtml(cf)}" aria-label="Remove ${escapeHtml(cf)}" title="Remove folder">✕</button>
+          </span>`
+        )
+        .join("");
+      customWrap.querySelectorAll(".custom-folder-remove").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          if (!window.pywebview?.api?.remove_advisor_custom_folder) return;
+          const res = await window.pywebview.api.remove_advisor_custom_folder(btn.dataset.removeCustom);
+          if (res?.ok && state) {
+            state.settings = { ...state.settings, advisor_custom_folders: res.advisor_custom_folders || [] };
+            if (res.cleaner) state.cleaner = res.cleaner;
+            renderCleaner(state);
+            showToast("Removed custom folder.");
+          }
+        });
+      });
+    } else {
+      customWrap.innerHTML = "";
+    }
+  }
+
   const folders = cleaner.scanned_folders || [];
   const btnFolders = document.getElementById("btn-view-folders");
   btnFolders.textContent = `Folders (${folders.length})`;
@@ -1138,9 +1302,11 @@ function renderCleaner(data) {
 
   const restoreBtn = document.getElementById("btn-restore-dismissed");
   if (restoreBtn) {
-    const disCount = cleaner.dismissed_count || 0;
+    const disCount = cleaner.scanned
+      ? (cleaner.dismissed_count || 0)
+      : (state?.settings?.ignored_advisor_count || 0);
     restoreBtn.classList.toggle("hidden", disCount === 0);
-    restoreBtn.textContent = `Restore Hidden (${disCount})`;
+    restoreBtn.textContent = `Restore Ignored (${disCount})`;
   }
 
   renderAdvisorKpis(cleaner);
@@ -1514,8 +1680,12 @@ function wireEvents() {
     clearTimeout(resizeSyncTimer);
     resizeSyncTimer = setTimeout(async () => {
       if (!window.pywebview?.api) return;
-      const res = await window.pywebview.api.get_window_state();
-      applyMaximizeUI(res?.maximized);
+      try {
+        const res = await window.pywebview.api.get_window_state();
+        applyMaximizeUI(res?.maximized);
+      } catch (_err) {
+        // Ignore transient bridge errors while window is closing
+      }
     }, 120);
   });
 
@@ -1580,6 +1750,68 @@ function wireEvents() {
       window.pywebview.api.start_drag();
     }
   });
+
+  document.getElementById("btn-theme-cycle")?.addEventListener("click", async () => {
+    const idx = THEME_ORDER.indexOf(currentTheme);
+    const next = THEME_ORDER[(idx + 1) % THEME_ORDER.length];
+    applyTheme(next);
+    if (window.pywebview?.api?.set_theme) {
+      await window.pywebview.api.set_theme(next);
+    }
+    showToast(`Theme: ${THEME_LABELS[next]}`);
+  });
+
+  document.getElementById("usg-idle-select")?.addEventListener("change", async (e) => {
+    const mins = Number(e.target.value || 5);
+    if (window.pywebview?.api?.set_idle_threshold_min) {
+      const res = await window.pywebview.api.set_idle_threshold_min(mins);
+      const applied = res?.idle_threshold_min || mins;
+      if (state?.usage) state.usage.idle_threshold_min = applied;
+      if (state?.settings) state.settings.idle_threshold_min = applied;
+      const metaEl = document.getElementById("ov-screen-meta");
+      if (metaEl) metaEl.textContent = `Excludes idle (≥${applied}m), locked & sleep`;
+      showToast(`Idle cutoff updated to ${applied} minutes.`);
+    }
+  });
+
+  document.getElementById("btn-export-usage")?.addEventListener("click", async () => {
+    if (!window.pywebview?.api?.export_usage_csv) return;
+    const res = await window.pywebview.api.export_usage_csv();
+    if (res?.ok) {
+      showToast(`Exported ${res.days} days (${res.rows} rows) to Downloads.`);
+    } else {
+      showToast(res?.error || "Could not export usage CSV.");
+    }
+  });
+
+  document.getElementById("advisor-threshold-select")?.addEventListener("change", async (e) => {
+    const mb = Number(e.target.value || 50);
+    if (!window.pywebview?.api?.set_advisor_large_file_mb) return;
+    const res = await window.pywebview.api.set_advisor_large_file_mb(mb);
+    if (res?.ok && state) {
+      state.settings = { ...state.settings, advisor_large_file_mb: res.advisor_large_file_mb };
+      if (res.cleaner) state.cleaner = res.cleaner;
+      renderCleaner(state);
+      showToast(`Large-file threshold set to ${res.advisor_large_file_mb} MB.`);
+    }
+  });
+
+  async function handleAddCustomFolder() {
+    if (!window.pywebview?.api?.pick_advisor_custom_folder) return;
+    const res = await window.pywebview.api.pick_advisor_custom_folder();
+    if (res?.cancelled) return;
+    if (res?.ok && state) {
+      state.settings = { ...state.settings, advisor_custom_folders: res.advisor_custom_folders || [] };
+      if (res.cleaner) state.cleaner = res.cleaner;
+      renderCleaner(state);
+      showToast(`Added scan folder: ${res.added}`);
+    } else if (res?.error) {
+      showToast(res.error);
+    }
+  }
+
+  document.getElementById("btn-add-folder")?.addEventListener("click", handleAddCustomFolder);
+  document.getElementById("btn-modal-add-folder")?.addEventListener("click", handleAddCustomFolder);
 
   document.getElementById("btn-close").addEventListener("click", () => {
     window.pywebview?.api.close_to_tray();
@@ -1734,7 +1966,7 @@ function wireEvents() {
       state.cleaner = updated;
       renderCleaner(state);
     }
-    showToast(`Dismissed "${item.name}" for this session.`);
+    showToast(`Ignored "${item.name}" across restarts.`);
   });
 
   document.getElementById("btn-restore-dismissed")?.addEventListener("click", async () => {
@@ -1752,7 +1984,7 @@ function wireEvents() {
       state.cleaner = updated;
       renderCleaner(state);
     }
-    showToast("Restored hidden suggestions.");
+    showToast("Restored ignored suggestions.");
   });
 
   document.getElementById("btn-view-log").addEventListener("click", async () => {
