@@ -12,7 +12,7 @@ A clear and concise description of what happened vs. what you expected.
 - Windows version: (e.g. Windows 11 24H2)
 - Device type: (Laptop / Desktop PC)
 - GPU: (NVIDIA / AMD / Intel / Integrated)
-- WinStance version: (e.g. v1.0.1)
+- WinStance version: (e.g. v1.0.2)
 - Run mode: (Standalone `.exe` / Installer / From source)
 
 ## Steps to reproduce
