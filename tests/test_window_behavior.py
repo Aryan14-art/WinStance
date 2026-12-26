@@ -721,11 +721,21 @@ class WindowAndThemeTests(unittest.TestCase):
         target_luid = "luid_0x00000000_0x0000fa69"
         other_luid = "luid_0x00000000_0x0001232e"
 
-        # 1. DXGI adapter lookup returns valid non-software LUID on this NVIDIA machine
-        detected_luid = tel_mod.get_nvidia_adapter_luid()
-        self.assertIsNotNone(detected_luid)
-        assert detected_luid is not None
-        self.assertTrue(detected_luid.startswith("luid_0x"))
+        # 1. DXGI adapter lookup picks NVIDIA vendor LUID and skips non-NVIDIA/software adapters
+        with patch.object(
+            tel_mod,
+            "enumerate_dxgi_gpus",
+            return_value=[
+                {"name": "AMD Radeon Graphics", "vendor_id": 0x1002, "luid": other_luid, "vram_total_bytes": 512},
+                {"name": "NVIDIA GeForce RTX", "vendor_id": 0x10DE, "luid": target_luid, "vram_total_bytes": 4096},
+            ],
+        ):
+            self.assertEqual(tel_mod.get_nvidia_adapter_luid(), target_luid)
+        with patch.object(tel_mod, "enumerate_dxgi_gpus", return_value=[]):
+            self.assertIsNone(tel_mod.get_nvidia_adapter_luid())
+        real_luid = tel_mod.get_nvidia_adapter_luid()
+        if real_luid is not None:
+            self.assertTrue(real_luid.startswith("luid_0x"))
 
         # 2. Aggregates ONLY matching LUID across 5 engine buckets, takes highest engine, clamps 0..100
         samples = [
