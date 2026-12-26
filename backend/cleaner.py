@@ -173,12 +173,23 @@ def get_cleaner_log_path(log_path: Optional[Path] = None) -> Path:
     return path
 
 
-def append_cleaner_log(action: str, detail: str, log_path: Optional[Path] = None) -> None:
-    """Append a timestamped audit line to cleaner.log."""
+CLEANER_LOG_MAX_BYTES = 512 * 1024
+
+
+def append_cleaner_log(
+    action: str,
+    detail: str,
+    log_path: Optional[Path] = None,
+    max_bytes: int = CLEANER_LOG_MAX_BYTES,
+) -> None:
+    """Append a timestamped audit line to cleaner.log, rotating to cleaner.log.1 over max_bytes."""
     target = get_cleaner_log_path(log_path)
     ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     line = f"[{ts}] {action}: {detail}\n"
     try:
+        if max_bytes > 0 and target.exists() and target.stat().st_size >= max_bytes:
+            backup = target.with_name(f"{target.name}.1")
+            os.replace(target, backup)
         with target.open("a", encoding="utf-8") as fh:
             fh.write(line)
     except OSError:

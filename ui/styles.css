@@ -2182,3 +2182,7 @@ button:disabled {
   position: fixed; bottom: 32px; right: 14px; padding: 8px 12px; border-radius: var(--radius-control);
   background: var(--bg-raised); border: 1px solid var(--accent-border); color: var(--text-primary); font-size: 12px; z-index: 30;
 }
+.toast.toast-error {
+  border-color: var(--accent);
+  background: rgba(225, 29, 72, 0.16);
+}

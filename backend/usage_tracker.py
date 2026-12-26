@@ -976,6 +976,9 @@ class UsageTracker:
                 "CREATE INDEX IF NOT EXISTS idx_usage_sessions_date_exe ON usage_sessions(date, exe_name)"
             )
             self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_usage_sessions_type_end ON usage_sessions(session_type, end_ts)"
+            )
+            self._conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS tracker_spans (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1641,105 +1644,117 @@ class UsageTracker:
             slept_override=slept,
         )
 
-    def _run_loop(self) -> None:
-        self._smtc_reader = InProcessSmtcReader(self._logger)
-        self._power_watcher = _DisplayPowerWatcher(self._logger)
-        self._power_watcher.start()
-
+    def _step_run_loop(self, last_sample_mono: float) -> float:
+        """Execute a single tracker polling tick and return updated last_sample_mono."""
         now_mono, now_wall = self._clock_fn()
-        with self._lock:
-            visible0 = self._desktop_visible_fn()
-            if visible0:
-                self._open_span_locked(now_wall)
-            else:
+        desktop_visible = self._desktop_visible_fn()
+        if not desktop_visible:
+            if not self._logged_hidden_desktop:
                 self._logger.warning("Tracker cannot see active input desktop; recording paused.")
                 self._logged_hidden_desktop = True
-            self._prev_mono = now_mono
-            self._prev_wall = now_wall
-            idle0 = (
-                self._controller_monitor.effective_idle_seconds(get_idle_seconds(), now_mono)
-                if visible0
-                else 0.0
-            )
-            self._idle_anchor_mono = now_mono - idle0
-            self._idle_anchor_wall = now_wall - idle0
-            self._prev_idle_sec = idle0
+            if (now_mono - last_sample_mono) >= 1.0:
+                last_sample_mono = now_mono
+                self.process_sample(
+                    now_mono=now_mono,
+                    now_wall=now_wall,
+                    idle_sec=0.0,
+                    locked=True,
+                    screen_off=False,
+                    display_required=False,
+                    fg_exe=None,
+                    fg_display=None,
+                    fg_minimized=False,
+                    smtc_sessions=(),
+                    desktop_visible=False,
+                )
+            return last_sample_mono
+        self._logged_hidden_desktop = False
+
+        locked = is_workstation_locked()
+        screen_off = self._power_watcher.screen_off if self._power_watcher else False
+        if not locked and not screen_off:
+            self._controller_monitor.poll(now_mono)
+
+        if (now_mono - last_sample_mono) < 1.0:
+            return last_sample_mono
+        last_sample_mono = now_mono
+
+        kb_idle_sec = get_idle_seconds()
+        idle_sec = self._controller_monitor.effective_idle_seconds(kb_idle_sec, now_mono)
+        pwr_sleep = self._power_watcher.pop_sleep_event() if self._power_watcher else False
+
+        disp_ok, disp_rc, disp_req = read_display_required()
+        self.diagnostics.display_req_ok = disp_ok
+        if disp_ok:
+            self.diagnostics.display_req_error = None
+            if not self._logged_disp_ok:
+                self._logger.info("CallNtPowerInformation(16) display_required reader OK (val=%s).", disp_req)
+                self._logged_disp_ok = True
+        else:
+            self.diagnostics.display_req_error = f"CallNtPowerInformation rc={disp_rc}"
+            if not self._logged_disp_err:
+                self._logger.error("CallNtPowerInformation(16) failed with rc=%d.", disp_rc)
+                self._logged_disp_err = True
+
+        smtc_sessions = self._smtc_reader.read_sessions(locked=locked) if self._smtc_reader else ()
+        if self._smtc_reader:
+            self.diagnostics.smtc_ok = self._smtc_reader.ready
+            self.diagnostics.smtc_error = self._smtc_reader.last_error
+
+        if locked or screen_off:
+            fg_exe, fg_disp, fg_min = None, None, False
+        else:
+            fg_exe, fg_disp, fg_min = self._get_foreground_app_info()
+
+        self.process_sample(
+            now_mono=now_mono,
+            now_wall=now_wall,
+            idle_sec=idle_sec,
+            locked=locked,
+            screen_off=screen_off,
+            display_required=disp_req,
+            fg_exe=fg_exe,
+            fg_display=fg_disp,
+            fg_minimized=fg_min,
+            smtc_sessions=smtc_sessions,
+            slept_override=(True if pwr_sleep else None),
+        )
+        return last_sample_mono
+
+    def _run_loop(self) -> None:
+        try:
+            self._smtc_reader = InProcessSmtcReader(self._logger)
+            self._power_watcher = _DisplayPowerWatcher(self._logger)
+            self._power_watcher.start()
+
+            now_mono, now_wall = self._clock_fn()
+            with self._lock:
+                visible0 = self._desktop_visible_fn()
+                if visible0:
+                    self._open_span_locked(now_wall)
+                else:
+                    self._logger.warning("Tracker cannot see active input desktop; recording paused.")
+                    self._logged_hidden_desktop = True
+                self._prev_mono = now_mono
+                self._prev_wall = now_wall
+                idle0 = (
+                    self._controller_monitor.effective_idle_seconds(get_idle_seconds(), now_mono)
+                    if visible0
+                    else 0.0
+                )
+                self._idle_anchor_mono = now_mono - idle0
+                self._idle_anchor_wall = now_wall - idle0
+                self._prev_idle_sec = idle0
+        except Exception:
+            self._logger.exception("Error initializing usage tracker loop; continuing safely.")
+            now_mono, _ = self._clock_fn()
 
         last_sample_mono = now_mono
         while not self._stop_event.wait(XINPUT_POLL_INTERVAL_SECONDS):
-            now_mono, now_wall = self._clock_fn()
-            desktop_visible = self._desktop_visible_fn()
-            if not desktop_visible:
-                if not self._logged_hidden_desktop:
-                    self._logger.warning("Tracker cannot see active input desktop; recording paused.")
-                    self._logged_hidden_desktop = True
-                if (now_mono - last_sample_mono) >= 1.0:
-                    last_sample_mono = now_mono
-                    self.process_sample(
-                        now_mono=now_mono,
-                        now_wall=now_wall,
-                        idle_sec=0.0,
-                        locked=True,
-                        screen_off=False,
-                        display_required=False,
-                        fg_exe=None,
-                        fg_display=None,
-                        fg_minimized=False,
-                        smtc_sessions=(),
-                        desktop_visible=False,
-                    )
-                continue
-            self._logged_hidden_desktop = False
-
-            locked = is_workstation_locked()
-            screen_off = self._power_watcher.screen_off if self._power_watcher else False
-            if not locked and not screen_off:
-                self._controller_monitor.poll(now_mono)
-
-            if (now_mono - last_sample_mono) < 1.0:
-                continue
-            last_sample_mono = now_mono
-
-            kb_idle_sec = get_idle_seconds()
-            idle_sec = self._controller_monitor.effective_idle_seconds(kb_idle_sec, now_mono)
-            pwr_sleep = self._power_watcher.pop_sleep_event() if self._power_watcher else False
-
-            disp_ok, disp_rc, disp_req = read_display_required()
-            self.diagnostics.display_req_ok = disp_ok
-            if disp_ok:
-                self.diagnostics.display_req_error = None
-                if not self._logged_disp_ok:
-                    self._logger.info("CallNtPowerInformation(16) display_required reader OK (val=%s).", disp_req)
-                    self._logged_disp_ok = True
-            else:
-                self.diagnostics.display_req_error = f"CallNtPowerInformation rc={disp_rc}"
-                if not self._logged_disp_err:
-                    self._logger.error("CallNtPowerInformation(16) failed with rc=%d.", disp_rc)
-                    self._logged_disp_err = True
-
-            smtc_sessions = self._smtc_reader.read_sessions(locked=locked) if self._smtc_reader else ()
-            if self._smtc_reader:
-                self.diagnostics.smtc_ok = self._smtc_reader.ready
-                self.diagnostics.smtc_error = self._smtc_reader.last_error
-
-            if locked or screen_off:
-                fg_exe, fg_disp, fg_min = None, None, False
-            else:
-                fg_exe, fg_disp, fg_min = self._get_foreground_app_info()
-
-            self.process_sample(
-                now_mono=now_mono,
-                now_wall=now_wall,
-                idle_sec=idle_sec,
-                locked=locked,
-                screen_off=screen_off,
-                display_required=disp_req,
-                fg_exe=fg_exe,
-                fg_display=fg_disp,
-                fg_minimized=fg_min,
-                smtc_sessions=smtc_sessions,
-                slept_override=(True if pwr_sleep else None),
-            )
+            try:
+                last_sample_mono = self._step_run_loop(last_sample_mono)
+            except Exception:
+                self._logger.exception("Unhandled error in usage tracker loop; continuing.")
 
     def start(self) -> None:
         """Start background 1s usage tracking thread."""
@@ -1900,25 +1915,38 @@ class UsageTracker:
             "uptime_seconds": int(round(uptime_sec)) if tracked else 0,
         }
 
+    def _get_recorded_dates_locked(self, today_str: str, include_pending: bool = True) -> list[str]:
+        dates = {
+            row[0]
+            for row in self._conn.execute(
+                """
+                SELECT date FROM daily_usage WHERE active_seconds > 0 OR uptime_seconds > 0
+                UNION
+                SELECT DISTINCT date FROM usage_sessions
+                """
+            ).fetchall()
+            if row[0] and row[0] <= today_str
+        }
+        if include_pending:
+            for chunk in self._pending_sessions:
+                d_s = str(chunk.get("date") or "")
+                if d_s and d_s <= today_str and int(chunk.get("duration_sec") or 0) > 0:
+                    dates.add(d_s)
+            for d_s, u_sec in self._pending_uptime_by_day.items():
+                if d_s and d_s <= today_str and u_sec > 0:
+                    dates.add(d_s)
+        return sorted(dates)
+
     def get_recorded_dates(self, today_override: Optional[date] = None) -> list[str]:
         """Return sorted list of all recorded calendar dates (ISO YYYY-MM-DD)."""
         today_str = (today_override or date.today()).isoformat()
         with self._lock:
             self._flush_locked()
-            dates = {
-                row[0]
-                for row in self._conn.execute(
-                    """
-                    SELECT date FROM daily_usage WHERE active_seconds > 0 OR uptime_seconds > 0
-                    UNION
-                    SELECT DISTINCT date FROM usage_sessions
-                    """
-                ).fetchall()
-                if row[0] and row[0] <= today_str
-            }
-        return sorted(dates)
+            return self._get_recorded_dates_locked(today_str, include_pending=False)
 
-    def _read_day_apps_locked(self, d_str: str, video_recorded: bool) -> list[dict[str, Any]]:
+    def _read_day_apps_locked(
+        self, d_str: str, video_recorded: bool, include_pending: bool = False
+    ) -> list[dict[str, Any]]:
         """Read normalized per-app durations for one day without altering stored app_usage sums."""
         app_map: dict[str, dict[str, Any]] = {}
         for exe_name, display_name, secs in self._conn.execute(
@@ -1944,6 +1972,25 @@ class UsageTracker:
             ).fetchall():
                 norm_exe, _ = _normalize_exe_and_display(exe_name, "", KNOWN_APP_NAMES)
                 video_by_exe[norm_exe] = video_by_exe.get(norm_exe, 0) + int(dur)
+
+        if include_pending:
+            for chunk in self._pending_sessions:
+                if chunk.get("date") != d_str:
+                    continue
+                dur = int(chunk.get("duration_sec") or 0)
+                if dur <= 0:
+                    continue
+                norm_exe, resolved = _normalize_exe_and_display(
+                    str(chunk.get("exe_name") or ""),
+                    str(chunk.get("display_name") or ""),
+                    KNOWN_APP_NAMES,
+                )
+                if norm_exe in app_map:
+                    app_map[norm_exe]["seconds"] += float(dur)
+                else:
+                    app_map[norm_exe] = {"exe": norm_exe, "name": resolved, "seconds": float(dur)}
+                if video_recorded and chunk.get("session_type") == "video":
+                    video_by_exe[norm_exe] = video_by_exe.get(norm_exe, 0) + dur
 
         raw_list = [
             {
@@ -2403,7 +2450,6 @@ class UsageTracker:
         start_day = today - timedelta(days=6)
 
         with self._lock:
-            self._flush_locked()
             upgrade_day, _ = self._get_upgrade_meta_locked()
             daily_rows = {
                 row[0]: (float(row[1]), float(row[2]), str(row[3] or ""), bool(row[4]))
@@ -2426,7 +2472,34 @@ class UsageTracker:
                     (start_day.isoformat(), today_str),
                 ).fetchall()
             )
-            app_list_today = self._read_day_apps_locked(today_str, video_recorded=True)
+
+            # Include unsaved in-memory buffered seconds so live UI updates without DB writes
+            start_str = start_day.isoformat()
+            pending_active: dict[str, int] = {}
+            for chunk in self._pending_sessions:
+                d_s = str(chunk.get("date") or "")
+                dur = int(chunk.get("duration_sec") or 0)
+                if start_str <= d_s <= today_str and dur > 0:
+                    pending_active[d_s] = pending_active.get(d_s, 0) + dur
+                    session_map[d_s] = int(session_map.get(d_s, 0)) + dur
+
+            for d_s in set(pending_active.keys()) | {
+                d_k for d_k in self._pending_uptime_by_day if start_str <= d_k <= today_str
+            }:
+                a_add = float(pending_active.get(d_s, 0))
+                u_add = float(self._pending_uptime_by_day.get(d_s, 0.0))
+                if a_add <= 0 and u_add <= 0:
+                    continue
+                if d_s in daily_rows:
+                    prev_a, prev_u, q, hp = daily_rows[d_s]
+                    daily_rows[d_s] = (prev_a + a_add, prev_u + u_add, q, hp)
+                else:
+                    daily_rows[d_s] = (a_add, u_add, "", False)
+
+            app_list_today = self._read_day_apps_locked(
+                today_str, video_recorded=True, include_pending=True
+            )
+            recorded_dates = self._get_recorded_dates_locked(today_str, include_pending=True)
 
         weekly_history: list[dict[str, Any]] = []
         for offset in range(7):
@@ -2455,7 +2528,6 @@ class UsageTracker:
         top_apps = app_list_today[:top_n]
         today_active_sec = daily_rows.get(today_str, (0.0, 0.0, "", False))[0]
         live_uptime_min = max(0, int((time.time() - psutil.boot_time()) // 60))
-        recorded_dates = self.get_recorded_dates(today_override=today)
 
         return {
             "idle_threshold_min": int(round(self._idle_threshold_sec // 60)),
@@ -2474,6 +2546,15 @@ class UsageTracker:
         with self._lock:
             self._idle_threshold_sec = float(clamped * 60)
         return clamped
+
+    @staticmethod
+    def _csv_safe_cell(value: object) -> str:
+        """Prefix spreadsheet formula triggers (=, +, -, @ or leading tab/CR/LF) with an apostrophe."""
+        text = str(value or "")
+        stripped = text.lstrip(" \t\r\n")
+        if text[:1] in ("\t", "\r", "\n") or stripped[:1] in ("=", "+", "-", "@"):
+            return f"'{text}"
+        return text
 
     def export_usage_csv(self, out_path: Path, today_override: Optional[date] = None) -> dict[str, Any]:
         """Export recorded daily & per-app screen-time history (no titles or URLs) to CSV."""
@@ -2498,7 +2579,7 @@ class UsageTracker:
             )
             for d_str in recorded:
                 dv = self.get_day_view(d_str, today_override=today)
-                day_status = dv.get("status_label") or "Complete"
+                day_status = self._csv_safe_cell(dv.get("status_label") or "Complete")
                 day_tot = int(dv.get("total_seconds") or 0)
                 day_vid = dv.get("video_seconds")
                 day_vid_str = "" if day_vid is None else str(int(day_vid))
@@ -2515,8 +2596,8 @@ class UsageTracker:
                             day_status,
                             day_tot,
                             day_vid_str,
-                            str(a.get("exe") or ""),
-                            str(a.get("name") or ""),
+                            self._csv_safe_cell(a.get("exe") or ""),
+                            self._csv_safe_cell(a.get("name") or ""),
                             int(a.get("seconds") or 0),
                             "" if av is None else str(int(av)),
                         ]

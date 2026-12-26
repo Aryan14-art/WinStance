@@ -1128,6 +1128,189 @@ class UsageTrackerTests(unittest.TestCase):
         self.assertEqual(rows[0]["date"], "2026-12-10")
         self.assertEqual(rows[0]["app_exe"], "code.exe")
 
+    def test_run_loop_exception_logged_and_thread_keeps_running(self) -> None:
+        clock = FakeClock(datetime(2026, 12, 11, 10, 0, 0))
+
+        def _tick_clock() -> tuple[float, float]:
+            return clock.advance(0.6)
+
+        with tempfile.TemporaryDirectory() as td:
+            tr = UsageTracker(
+                db_path=Path(td) / "loop_err.db",
+                seed_boot_uptime=False,
+                clock_fn=_tick_clock,
+                enable_file_log=True,
+                desktop_visible_fn=lambda: True,
+            )
+            calls = {"n": 0}
+            seen_after_err = []
+
+            def _flaky_fg():
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    raise RuntimeError("boom once")
+                seen_after_err.append(calls["n"])
+                return ("code.exe", "Visual Studio Code", False)
+
+            fake_watcher = MagicMock()
+            fake_watcher.screen_off = False
+            fake_watcher.pop_sleep_event.return_value = False
+            fake_smtc = MagicMock()
+            fake_smtc.read_sessions.return_value = ()
+            fake_smtc.ready = True
+            fake_smtc.last_error = None
+
+            with (
+                patch("backend.usage_tracker.XINPUT_POLL_INTERVAL_SECONDS", 0.02),
+                patch("backend.usage_tracker.InProcessSmtcReader", return_value=fake_smtc),
+                patch("backend.usage_tracker._DisplayPowerWatcher", return_value=fake_watcher),
+                patch("backend.usage_tracker.is_workstation_locked", return_value=False),
+                patch("backend.usage_tracker.get_idle_seconds", return_value=0.0),
+                patch("backend.usage_tracker.read_display_required", return_value=(True, 0, False)),
+                patch.object(tr, "_get_foreground_app_info", side_effect=_flaky_fg),
+            ):
+                tr.start()
+                try:
+                    deadline = time.monotonic() + 2.0
+                    while len(seen_after_err) < 2 and time.monotonic() < deadline:
+                        time.sleep(0.02)
+                    self.assertIsNotNone(tr._thread)
+                    assert tr._thread is not None
+                    self.assertTrue(tr._thread.is_alive())
+                    self.assertGreaterEqual(len(seen_after_err), 2)
+                finally:
+                    tr.stop()
+
+            log_path = Path(td) / "logs" / "tracker.log"
+            self.assertTrue(log_path.exists())
+            self.assertIn("boom once", log_path.read_text(encoding="utf-8"))
+
+    def test_get_usage_snapshot_does_not_write_db_and_includes_pending_seconds(self) -> None:
+        clock = FakeClock(datetime(2026, 12, 12, 14, 0, 0))
+        with tempfile.TemporaryDirectory() as td:
+            db_path = Path(td) / "snap_nowrite.db"
+            tr = UsageTracker(
+                db_path=db_path,
+                seed_boot_uptime=False,
+                clock_fn=clock.now,
+                enable_file_log=False,
+            )
+            try:
+                with tr._lock:
+                    tr._open_span_locked(clock.wall)
+                # Prime and step 4 active seconds (< 10s FLUSH_INTERVAL_SECONDS -> buffered in memory)
+                tr.process_sample(
+                    now_mono=clock.mono,
+                    now_wall=clock.wall,
+                    idle_sec=0.0,
+                    locked=False,
+                    screen_off=False,
+                    display_required=False,
+                    fg_exe="code.exe",
+                    fg_display="Visual Studio Code",
+                    fg_minimized=False,
+                    smtc_sessions=(),
+                )
+                for _ in range(4):
+                    m, w = clock.advance(1.0)
+                    tr.process_sample(
+                        now_mono=m,
+                        now_wall=w,
+                        idle_sec=0.0,
+                        locked=False,
+                        screen_off=False,
+                        display_required=False,
+                        fg_exe="code.exe",
+                        fg_display="Visual Studio Code",
+                        fg_minimized=False,
+                        smtc_sessions=(),
+                    )
+
+                changes_before = tr._conn.total_changes
+                for _ in range(5):
+                    snap = tr.get_usage_snapshot(today_override=date(2026, 12, 12))
+                changes_after = tr._conn.total_changes
+
+                self.assertEqual(changes_after, changes_before)
+                self.assertEqual(snap["screen_time_today_sec"], 4)
+                apps = {a["exe"]: a["seconds"] for a in snap["top_apps"]}
+                self.assertEqual(apps.get("code.exe"), 4)
+            finally:
+                tr.stop()
+
+    def test_export_usage_csv_neutralizes_formula_injection_cells(self) -> None:
+        import csv
+
+        clock = FakeClock(datetime(2026, 12, 12, 10, 0, 0))
+        with tempfile.TemporaryDirectory() as tmp:
+            tr = UsageTracker(
+                db_path=Path(tmp) / "csv_safe.db",
+                seed_boot_uptime=False,
+                clock_fn=clock.now,
+                enable_file_log=False,
+            )
+            try:
+                with tr._lock:
+                    tr._open_span_locked(clock.wall)
+                cases = [
+                    ("=cmd|' /C calc'!A0.exe", '=HYPERLINK("http://bad", "Click")'),
+                    ("+evil.exe", "@SUM(A1:A2)"),
+                    ("-flag.exe", "  \t=1+1"),
+                ]
+                tr.process_sample(
+                    now_mono=clock.mono,
+                    now_wall=clock.wall,
+                    idle_sec=0.0,
+                    locked=False,
+                    screen_off=False,
+                    display_required=False,
+                    fg_exe="init.exe",
+                    fg_display="Init",
+                    fg_minimized=False,
+                    smtc_sessions=(),
+                )
+                for exe, name in cases:
+                    m, w = clock.advance(1.0)
+                    tr.process_sample(
+                        now_mono=m,
+                        now_wall=w,
+                        idle_sec=0.0,
+                        locked=False,
+                        screen_off=False,
+                        display_required=False,
+                        fg_exe=exe,
+                        fg_display=name,
+                        fg_minimized=False,
+                        smtc_sessions=(),
+                    )
+                m, w = clock.advance(1.0)
+                tr.process_sample(
+                    now_mono=m,
+                    now_wall=w,
+                    idle_sec=0.0,
+                    locked=False,
+                    screen_off=False,
+                    display_required=False,
+                    fg_exe="code.exe",
+                    fg_display="Code",
+                    fg_minimized=False,
+                    smtc_sessions=(),
+                )
+                with tr._lock:
+                    tr._flush_locked()
+
+                out_csv = Path(tmp) / "usage.csv"
+                tr.export_usage_csv(out_csv, today_override=date(2026, 12, 13))
+                with out_csv.open("r", encoding="utf-8-sig", newline="") as fh:
+                    rows = list(csv.reader(fh))
+                by_prefix = {row[4]: row[5] for row in rows[1:]}
+                for exe, name in cases:
+                    self.assertIn(f"'{exe}", by_prefix)
+                    self.assertEqual(by_prefix[f"'{exe}"], f"'{name}")
+                self.assertEqual(by_prefix.get("code.exe"), "Code")
+            finally:
+                tr.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

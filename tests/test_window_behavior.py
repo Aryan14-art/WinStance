@@ -6,7 +6,7 @@ from pathlib import Path
 import unittest
 from unittest.mock import MagicMock, patch
 
-from backend.config import DEFAULT_HEIGHT, DEFAULT_WIDTH, MIN_HEIGHT, MIN_WIDTH
+from backend.config import APP_VERSION, DEFAULT_HEIGHT, DEFAULT_WIDTH, MIN_HEIGHT, MIN_WIDTH
 from backend.telemetry import TelemetrySampler
 from backend.usage_tracker import UsageTracker
 from backend.win32_helpers import (
@@ -310,7 +310,8 @@ class WindowAndThemeTests(unittest.TestCase):
         html = Path("ui/index.html").read_text(encoding="utf-8")
         js = Path("ui/app.js").read_text(encoding="utf-8")
         css = Path("ui/styles.css").read_text(encoding="utf-8")
-        self.assertIn("v1.0.0", html)
+        self.assertIn("v1.0.1", html)
+        self.assertEqual(APP_VERSION, "v1.0.1")
         self.assertIn("WinStance", html)
         self.assertNotIn("Stage 6", html)
         self.assertIn("Awake time", html)
@@ -866,6 +867,7 @@ class WindowAndThemeTests(unittest.TestCase):
             ts._last_net_nic_ts = 100.0
             ts._net_adapter_cache = "Wi-Fi"
             with (
+                patch.object(ts, "_safe_psutil_net_pernic", return_value=None),
                 patch.object(ts, "_safe_psutil_net_io", return_value=net1),
                 patch.object(tel_mod.time, "monotonic", return_value=101.0),
             ):
@@ -873,6 +875,60 @@ class WindowAndThemeTests(unittest.TestCase):
             self.assertEqual(adapter, "Wi-Fi")
             self.assertAlmostEqual(down_mbps, 10.0, places=1)
             self.assertAlmostEqual(up_mbps, 2.0, places=1)
+        finally:
+            ts.stop()
+
+    def test_network_activity_matches_displayed_adapter_and_multi_nic(self) -> None:
+        import backend.telemetry as tel_mod
+
+        ts = TelemetrySampler(10)
+        try:
+            st = {
+                "Wi-Fi": type("St", (), {"isup": True})(),
+                "Ethernet": type("St", (), {"isup": True})(),
+                "vEthernet (Default)": type("St", (), {"isup": True})(),
+            }
+            p0 = {
+                "Wi-Fi": type("Net", (), {"bytes_recv": 1_000_000, "bytes_sent": 200_000})(),
+                "Ethernet": type("Net", (), {"bytes_recv": 9_000_000, "bytes_sent": 9_000_000})(),
+                "vEthernet (Default)": type("Net", (), {"bytes_recv": 0, "bytes_sent": 0})(),
+            }
+            # Only Wi-Fi and vEthernet transfer; Ethernet (with higher total bytes) is idle ->
+            # rate & name must reflect Wi-Fi alone and exclude vEthernet!
+            p1 = {
+                "Wi-Fi": type("Net", (), {"bytes_recv": 2_250_000, "bytes_sent": 450_000})(),
+                "Ethernet": type("Net", (), {"bytes_recv": 9_000_000, "bytes_sent": 9_000_000})(),
+                "vEthernet (Default)": type("Net", (), {"bytes_recv": 5_000_000, "bytes_sent": 0})(),
+            }
+            ts._prev_net_pernic = p0
+            ts._prev_net_ts = 100.0
+            ts._net_stats_cache = st
+            ts._last_net_nic_ts = 100.0
+            with (
+                patch.object(ts, "_safe_psutil_net_pernic", return_value=p1),
+                patch.object(ts, "_safe_psutil_net_if_stats", return_value=st),
+                patch.object(tel_mod.time, "monotonic", return_value=101.0),
+            ):
+                down1, up1, adp1 = ts._read_network_activity()
+            self.assertEqual(adp1, "Wi-Fi")
+            self.assertAlmostEqual(down1, 10.0, places=1)
+            self.assertAlmostEqual(up1, 2.0, places=1)
+
+            # Next tick: BOTH Wi-Fi and Ethernet transfer -> total matches both and label says All active (2)
+            p2 = {
+                "Wi-Fi": type("Net", (), {"bytes_recv": 3_500_000, "bytes_sent": 450_000})(),
+                "Ethernet": type("Net", (), {"bytes_recv": 10_250_000, "bytes_sent": 9_250_000})(),
+                "vEthernet (Default)": type("Net", (), {"bytes_recv": 5_000_000, "bytes_sent": 0})(),
+            }
+            with (
+                patch.object(ts, "_safe_psutil_net_pernic", return_value=p2),
+                patch.object(ts, "_safe_psutil_net_if_stats", return_value=st),
+                patch.object(tel_mod.time, "monotonic", return_value=102.0),
+            ):
+                down2, up2, adp2 = ts._read_network_activity()
+            self.assertEqual(adp2, "All active (2)")
+            self.assertAlmostEqual(down2, 20.0, places=1)
+            self.assertAlmostEqual(up2, 2.0, places=1)
         finally:
             ts.stop()
 
@@ -908,6 +964,274 @@ class WindowAndThemeTests(unittest.TestCase):
             patch("backend.telemetry.kernel32.GetSystemPowerStatus", side_effect=_fake_sps(1, 1, 100)),
         ):
             self.assertEqual(TelemetrySampler._read_battery_status(), {"pct": 100, "state": "Plugged in · Full"})
+
+    def test_save_settings_is_thread_safe_no_lost_updates_or_tmp_race(self) -> None:
+        import json
+        import os
+        import tempfile
+        import threading
+        import time
+        import backend.config as cfg
+
+        orig_dumps = json.dumps
+        active = {"count": 0, "max": 0}
+        probe_lock = threading.Lock()
+
+        def slow_dumps(*args, **kwargs):
+            with probe_lock:
+                active["count"] += 1
+                active["max"] = max(active["max"], active["count"])
+            try:
+                time.sleep(0.02)
+                return orig_dumps(*args, **kwargs)
+            finally:
+                with probe_lock:
+                    active["count"] -= 1
+
+        with tempfile.TemporaryDirectory() as td:
+            errors: list[BaseException] = []
+            updates_list = [
+                {"theme": "light"},
+                {"idle_threshold_min": 10},
+                {"advisor_large_file_mb": 100},
+                {"start_with_windows": True},
+            ]
+
+            def worker(upd: dict) -> None:
+                try:
+                    cfg.save_settings(upd)
+                except BaseException as exc:
+                    errors.append(exc)
+
+            with (
+                patch.dict(os.environ, {"WINSTANCE_DATA_DIR": td}),
+                patch.object(cfg.json, "dumps", side_effect=slow_dumps),
+            ):
+                threads = [threading.Thread(target=worker, args=(u,)) for u in updates_list]
+                for t in threads:
+                    t.start()
+                for t in threads:
+                    t.join(timeout=5.0)
+                final = cfg.load_settings()
+
+            self.assertEqual(errors, [])
+            self.assertEqual(active["max"], 1)
+            self.assertEqual(final["theme"], "light")
+            self.assertEqual(final["idle_threshold_min"], 10)
+            self.assertEqual(final["advisor_large_file_mb"], 100)
+            self.assertTrue(final["start_with_windows"])
+
+    def test_load_settings_bad_bytes_and_per_key_wrong_types_fallback(self) -> None:
+        import json
+        import os
+        import tempfile
+        import backend.config as cfg
+
+        defaults = cfg.default_settings()
+        with tempfile.TemporaryDirectory() as td:
+            with patch.dict(os.environ, {"WINSTANCE_DATA_DIR": td}):
+                settings_file = Path(td) / "settings.json"
+
+                # 1. Corrupt non-UTF-8 bytes must fall back cleanly to defaults
+                settings_file.write_bytes(b"\xff\xfe\x80\x81not-utf8-or-json")
+                self.assertEqual(cfg.load_settings(), defaults)
+
+                # 2. Valid JSON but non-dict top-level (e.g. list) must return defaults
+                settings_file.write_text("[1, 2, 3]", encoding="utf-8")
+                self.assertEqual(cfg.load_settings(), defaults)
+
+                # 3. Mix of valid and wrong-type / invalid values: keep valid, reset only invalid
+                mixed = {
+                    "window_x": "bad",
+                    "window_y": True,
+                    "window_width": 900,
+                    "window_height": "oops",
+                    "start_with_windows": "yes",
+                    "theme": "light",
+                    "idle_threshold_min": True,
+                    "advisor_large_file_mb": 999,
+                    "ignored_advisor_ids": [123, "keep_id"],
+                    "ignored_advisor_labels": ["not_a_dict"],
+                    "advisor_custom_folders": 42,
+                }
+                settings_file.write_text(json.dumps(mixed), encoding="utf-8")
+                loaded = cfg.load_settings()
+
+                self.assertIsNone(loaded["window_x"])
+                self.assertIsNone(loaded["window_y"])
+                self.assertEqual(loaded["window_width"], 900)
+                self.assertEqual(loaded["window_height"], defaults["window_height"])
+                self.assertEqual(loaded["start_with_windows"], False)
+                self.assertEqual(loaded["theme"], "light")
+                self.assertEqual(loaded["idle_threshold_min"], defaults["idle_threshold_min"])
+                self.assertEqual(loaded["advisor_large_file_mb"], defaults["advisor_large_file_mb"])
+                self.assertEqual(loaded["ignored_advisor_ids"], ["keep_id"])
+                self.assertEqual(loaded["ignored_advisor_labels"], {})
+                self.assertEqual(loaded["advisor_custom_folders"], [])
+
+                # Invalid theme string also resets to default
+                settings_file.write_text(json.dumps({"theme": "neon", "window_width": -10}), encoding="utf-8")
+                loaded2 = cfg.load_settings()
+                self.assertEqual(loaded2["theme"], defaults["theme"])
+                self.assertEqual(loaded2["window_width"], defaults["window_width"])
+
+    def test_dxgi_gpu_without_pdh_counters_reports_none_not_zero(self) -> None:
+        import backend.telemetry as tel_mod
+
+        ts = TelemetrySampler(10)
+        try:
+            ts._nvml_ready = False
+            ts._gpu_handle = None
+            ts._dxgi_gpu_cache = {
+                "name": "Intel(R) UHD Graphics",
+                "vendor_id": 0x8086,
+                "luid": "luid_0x00000000_0x00001234",
+                "vram_total_bytes": 4 * tel_mod.GIB,
+            }
+            ts._last_dxgi_ts = tel_mod.time.monotonic()
+            with patch.object(ts, "_init_nvml", return_value=None):
+                gpu = ts._read_gpu(None, None)
+            self.assertTrue(gpu["available"])
+            self.assertIsNone(gpu["pct"])
+            self.assertEqual(gpu["pct_source"], "dxgi")
+            self.assertIsNone(gpu["vram_used_gb"])
+            self.assertEqual(gpu["vram_total_gb"], 4.0)
+        finally:
+            ts.stop()
+
+        js = Path("ui/app.js").read_text(encoding="utf-8")
+        self.assertIn("gpuPctAvailable", js)
+        self.assertIn("ov.gpu_pct !== null", js)
+        self.assertIn('ov.gpu_vram_gb !== null', js)
+
+    def test_telemetry_pause_stops_sampling_and_resets_baselines_on_resume(self) -> None:
+        ts = TelemetrySampler(10)
+        try:
+            sample_calls: list[float] = []
+            with patch.object(ts, "_sample_once", side_effect=lambda: sample_calls.append(1.0)):
+                ts.set_paused(True)
+                ts.start()
+                # Even if _stop_event.wait(1.0) were reached, paused blocks immediately on _resume_event
+                import time
+                time.sleep(0.15)
+                self.assertEqual(sample_calls, [])
+
+                with patch.object(ts, "_reset_delta_baselines", wraps=ts._reset_delta_baselines) as reset_spy:
+                    ts.set_paused(False)
+                    reset_spy.assert_called_once()
+        finally:
+            ts.stop()
+
+    def test_telemetry_stop_joins_threads_before_closing_hardware_handles(self) -> None:
+        import threading
+        import backend.telemetry as tel_mod
+
+        ts = TelemetrySampler(10)
+        events: list[str] = []
+        worker_done = threading.Event()
+        slow_done = threading.Event()
+
+        def fake_fast() -> None:
+            while not ts._stop_event.is_set():
+                ts._stop_event.wait(0.02)
+            events.append("fast_thread_exited")
+            worker_done.set()
+
+        def fake_slow() -> None:
+            while not ts._stop_event.is_set():
+                ts._stop_event.wait(0.02)
+            events.append("slow_thread_exited")
+            slow_done.set()
+
+        fake_nvml = MagicMock()
+        fake_nvml.nvmlShutdown.side_effect = lambda: events.append("nvml_shutdown")
+        ts._nvml_ready = True
+
+        t_fast = threading.Thread(target=fake_fast, daemon=True)
+        t_slow = threading.Thread(target=fake_slow, daemon=True)
+        ts._thread = t_fast
+        ts._slow_thread = t_slow
+        t_fast.start()
+        t_slow.start()
+
+        with (
+            patch.object(ts._pdh, "close", side_effect=lambda: events.append("pdh_close")),
+            patch.object(tel_mod, "pynvml", fake_nvml),
+        ):
+            ts.stop()
+
+        self.assertTrue(worker_done.is_set())
+        self.assertTrue(slow_done.is_set())
+        self.assertIn("pdh_close", events)
+        self.assertIn("nvml_shutdown", events)
+        self.assertLess(events.index("fast_thread_exited"), events.index("pdh_close"))
+        self.assertLess(events.index("slow_thread_exited"), events.index("pdh_close"))
+        self.assertLess(events.index("fast_thread_exited"), events.index("nvml_shutdown"))
+
+    def test_telemetry_errors_are_logged(self) -> None:
+        ts = TelemetrySampler(10)
+        try:
+            with self.assertLogs(ts._logger, level="WARNING") as cm:
+                ts._error_last_logged.clear()
+                ts._log_error("run_loop", "Telemetry sampling step failed", RuntimeError("boom"))
+            self.assertTrue(any("Telemetry sampling step failed: RuntimeError: boom" in m for m in cm.output))
+        finally:
+            ts.stop()
+
+    def test_toggle_maximize_restore_preserves_zero_coordinates(self) -> None:
+        import main as app_main
+
+        rt = app_main.AppRuntime.__new__(app_main.AppRuntime)
+        rt.window = object()
+        rt._hwnd = 12345
+        rt.is_maximized = True
+        rt._restore_bounds = None
+        rt._programmatic_move_until = 0.0
+
+        set_calls: list[tuple[int, int, int, int, int]] = []
+        with (
+            patch.object(app_main, "cancel_native_drag"),
+            patch.object(rt, "_ensure_hwnd", return_value=12345),
+            patch.object(app_main, "load_settings", return_value={"window_x": 0, "window_y": 0, "window_width": 980, "window_height": 700}),
+            patch.object(app_main, "clamp_window_position", side_effect=lambda x, y, w, h: (x, y)),
+            patch.object(app_main, "get_hwnd_scale", return_value=1.0),
+            patch.object(app_main, "set_window_bounds_physical", side_effect=lambda *args: set_calls.append(args)),
+            patch.object(rt, "persist_window_bounds"),
+        ):
+            res = rt.toggle_maximize()
+
+        self.assertFalse(res)
+        self.assertEqual(set_calls, [(12345, 0, 0, 980, 700)])
+
+    def test_ui_actions_show_error_toast_on_failures(self) -> None:
+        import shutil
+        import subprocess
+
+        js = Path("ui/app.js").read_text(encoding="utf-8")
+        css = Path("ui/styles.css").read_text(encoding="utf-8")
+        self.assertIn(".toast.toast-error", css)
+        self.assertIn("function showErrorToast(", js)
+        self.assertIn('showErrorToast("Storage Advisor scan failed.", err)', js)
+        self.assertIn('showErrorToast("Could not export usage CSV.", err)', js)
+        self.assertIn('showErrorToast("Could not load weekly usage history.", err)', js)
+        node_bin = shutil.which("node")
+        if node_bin:
+            proc = subprocess.run([node_bin, "--check", "ui/app.js"], capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_installer_spec_and_readme_release_safety_checks(self) -> None:
+        iss = Path("installer/WinStance.iss").read_text(encoding="utf-8")
+        self.assertIn(r"AppMutex=Local\WinStanceMutex", iss)
+        self.assertIn(r"RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'WinStance')", iss)
+        self.assertIn(r"RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'Laptop Manager')", iss)
+
+        spec = Path("WinStance.spec").read_text(encoding="utf-8")
+        self.assertNotIn("upx=True", spec)
+        self.assertGreaterEqual(spec.count("upx=False"), 2)
+
+        readme = Path("README.md").read_text(encoding="utf-8")
+        self.assertIn("Portable (GitHub Releases)", readme)
+        self.assertIn("Installer (build locally)", readme)
 
 
 if __name__ == "__main__":

@@ -6,7 +6,10 @@ from collections import deque
 import ctypes
 from ctypes import wintypes
 import json
+import logging
+from logging.handlers import RotatingFileHandler
 import os
+from pathlib import Path
 import platform
 import subprocess
 import sys
@@ -821,9 +824,49 @@ class _PdhMonitor:
 class TelemetrySampler:
     """Samples live CPU, RAM, GPU, Disk, Battery, and Storage without admin or extra drivers."""
 
+    @staticmethod
+    def _create_logger() -> logging.Logger:
+        logger = logging.getLogger("winstance.telemetry")
+        logger.setLevel(logging.INFO)
+        logger.propagate = False
+        if logger.handlers:
+            return logger
+        # Attach rotating file log only in frozen build or explicit data-dir test override
+        env_dir = (
+            os.environ.get("WINSTANCE_DATA_DIR", "").strip()
+            or os.environ.get("LAPTOP_MANAGER_DATA_DIR", "").strip()
+        )
+        base_dir: Optional[Path] = None
+        if env_dir:
+            base_dir = Path(env_dir)
+        elif getattr(sys, "frozen", False):
+            local_app = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+            base_dir = Path(local_app) / "WinStance"
+        if base_dir is not None:
+            try:
+                log_dir = base_dir / "logs"
+                log_dir.mkdir(parents=True, exist_ok=True)
+                handler = RotatingFileHandler(
+                    log_dir / "telemetry.log",
+                    maxBytes=512 * 1024,
+                    backupCount=2,
+                    encoding="utf-8",
+                )
+                handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s"))
+                logger.addHandler(handler)
+            except OSError:
+                pass
+        return logger
+
     def __init__(self, history_seconds: int = 60) -> None:
+        self._logger = self._create_logger()
+        self._error_last_logged: dict[str, float] = {}
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
+        self._pause_lock = threading.Lock()
+        self._paused = False
+        self._resume_event = threading.Event()
+        self._resume_event.set()
         self._thread: Optional[threading.Thread] = None
         self._slow_thread: Optional[threading.Thread] = None
 
@@ -848,7 +891,9 @@ class TelemetrySampler:
         self._prev_disk_io = self._safe_psutil_disk_io()
         self._prev_disk_ts = time.monotonic()
         self._prev_net_io = self._safe_psutil_net_io()
+        self._prev_net_pernic = self._safe_psutil_net_pernic()
         self._prev_net_ts = time.monotonic()
+        self._net_stats_cache: Optional[dict[str, Any]] = self._safe_psutil_net_if_stats()
         self._net_adapter_cache = "Network"
         self._last_net_nic_ts = 0.0
 
@@ -870,6 +915,23 @@ class TelemetrySampler:
         self._refresh_slow_hardware()
         self._sample_once()
 
+    def _log_error(
+        self,
+        key: str,
+        message: str,
+        exc: Optional[BaseException] = None,
+        cooldown_sec: float = 60.0,
+    ) -> None:
+        now = time.monotonic()
+        last = self._error_last_logged.get(key, -1e9)
+        if cooldown_sec > 0.0 and (now - last) < cooldown_sec:
+            return
+        self._error_last_logged[key] = now
+        if exc is not None:
+            self._logger.warning("%s: %s: %s", message, type(exc).__name__, exc)
+        else:
+            self._logger.warning("%s", message)
+
     def _init_nvml(self) -> None:
         if pynvml is None:
             return
@@ -881,9 +943,10 @@ class TelemetrySampler:
                 raw_name.decode("utf-8", errors="replace") if isinstance(raw_name, bytes) else str(raw_name)
             )
             self._nvml_ready = True
-        except Exception:
+        except Exception as exc:
             self._nvml_ready = False
             self._gpu_handle = None
+            self._log_error("nvml_init", "NVML initialization unavailable", exc, cooldown_sec=300.0)
 
     @staticmethod
     def _safe_psutil_disk_io() -> Any:
@@ -899,17 +962,43 @@ class TelemetrySampler:
         except Exception:
             return None
 
-    def _detect_active_net_adapter(self) -> str:
+    @staticmethod
+    def _safe_psutil_net_pernic() -> Optional[dict[str, Any]]:
         try:
-            stats = psutil.net_if_stats()
-            pernic = psutil.net_io_counters(pernic=True)
+            data = psutil.net_io_counters(pernic=True)
+            return dict(data) if data else None
+        except Exception:
+            return None
+
+    @staticmethod
+    def _safe_psutil_net_if_stats() -> Optional[dict[str, Any]]:
+        try:
+            data = psutil.net_if_stats()
+            return dict(data) if data else None
+        except Exception:
+            return None
+
+    @staticmethod
+    def _is_virtual_nic(name: str) -> bool:
+        low = name.lower()
+        return "loopback" in low or "vethernet" in low or "isatap" in low or "teredo" in low
+
+    def _detect_active_net_adapter(
+        self,
+        stats: Optional[dict[str, Any]] = None,
+        pernic: Optional[dict[str, Any]] = None,
+    ) -> str:
+        try:
+            st_map = stats if stats is not None else (self._safe_psutil_net_if_stats() or {})
+            nic_map = pernic if pernic is not None else (self._safe_psutil_net_pernic() or {})
             best_name = "Network"
             best_bytes = -1
-            for name, st in stats.items():
-                low = name.lower()
-                if not st.isup or "loopback" in low or "vethernet" in low or "isatap" in low or "teredo" in low:
+            for name, cnt in nic_map.items():
+                if self._is_virtual_nic(name):
                     continue
-                cnt = pernic.get(name)
+                st = st_map.get(name)
+                if st is not None and not st.isup:
+                    continue
                 tot = (int(cnt.bytes_recv) + int(cnt.bytes_sent)) if cnt else 0
                 if tot > best_bytes:
                     best_bytes = tot
@@ -919,14 +1008,65 @@ class TelemetrySampler:
             return "Network"
 
     def _read_network_activity(self) -> tuple[float, float, str]:
-        """Return (down_mbps, up_mbps, adapter_name) from psutil network deltas."""
+        """Return (down_mbps, up_mbps, adapter_name) matching the counted adapter(s)."""
         now = time.monotonic()
+        dt = max(0.05, now - self._prev_net_ts)
+
+        pernic = self._safe_psutil_net_pernic()
+        if pernic is not None:
+            if self._net_stats_cache is None or (now - self._last_net_nic_ts) >= 5.0:
+                self._net_stats_cache = self._safe_psutil_net_if_stats()
+                self._net_adapter_cache = self._detect_active_net_adapter(self._net_stats_cache, pernic)
+                self._last_net_nic_ts = now
+
+            st_map = self._net_stats_cache or {}
+            candidates = [
+                name
+                for name in pernic
+                if not self._is_virtual_nic(name)
+                and (not st_map or (name in st_map and st_map[name].isup))
+            ]
+            if not candidates:
+                candidates = [name for name in pernic if not self._is_virtual_nic(name)]
+
+            down_mbps = 0.0
+            up_mbps = 0.0
+            adapter = self._net_adapter_cache or "Network"
+
+            if self._prev_net_pernic is not None and candidates:
+                active_deltas: list[tuple[str, int, int]] = []
+                for name in candidates:
+                    cur_c = pernic.get(name)
+                    prev_c = self._prev_net_pernic.get(name)
+                    if cur_c is None or prev_c is None:
+                        continue
+                    r_d = max(0, int(cur_c.bytes_recv) - int(prev_c.bytes_recv))
+                    s_d = max(0, int(cur_c.bytes_sent) - int(prev_c.bytes_sent))
+                    if (r_d + s_d) > 0:
+                        active_deltas.append((name, r_d, s_d))
+
+                if len(active_deltas) == 1:
+                    adapter, r_tot, s_tot = active_deltas[0]
+                    self._net_adapter_cache = adapter
+                    down_mbps = round((r_tot * 8.0) / (dt * 1_000_000.0), 1)
+                    up_mbps = round((s_tot * 8.0) / (dt * 1_000_000.0), 1)
+                elif len(active_deltas) > 1:
+                    r_tot = sum(item[1] for item in active_deltas)
+                    s_tot = sum(item[2] for item in active_deltas)
+                    adapter = f"All active ({len(active_deltas)})"
+                    down_mbps = round((r_tot * 8.0) / (dt * 1_000_000.0), 1)
+                    up_mbps = round((s_tot * 8.0) / (dt * 1_000_000.0), 1)
+
+            self._prev_net_pernic = pernic
+            self._prev_net_ts = now
+            return down_mbps, up_mbps, adapter
+
+        # Fallback to system-wide aggregate only when per-NIC counters are unavailable
         if (now - self._last_net_nic_ts) >= 5.0:
             self._net_adapter_cache = self._detect_active_net_adapter()
             self._last_net_nic_ts = now
 
         cur = self._safe_psutil_net_io()
-        dt = max(0.05, now - self._prev_net_ts)
         down_mbps = 0.0
         up_mbps = 0.0
         if cur is not None and self._prev_net_io is not None:
@@ -957,14 +1097,14 @@ class TelemetrySampler:
                 vram_used = (
                     round(max(0, int(pdh_gpu_mem_bytes)) / GIB, 1)
                     if pdh_gpu_mem_bytes is not None
-                    else 0.0
+                    else None
                 )
                 if pdh_gpu_pct is not None:
-                    pct = max(0, min(100, int(pdh_gpu_pct[0])))
+                    pct: Optional[int] = max(0, min(100, int(pdh_gpu_pct[0])))
                     pct_src = "pdh"
                     pct_tip = "Busiest GPU engine, like Task Manager"
                 else:
-                    pct = 0
+                    pct = None
                     pct_src = "dxgi"
                     pct_tip = "Windows GPU performance counters unavailable"
                 return {
@@ -1178,8 +1318,8 @@ class TelemetrySampler:
                     elif media_type == 3:
                         self._disk_type = "HDD"
                     return
-        except Exception:
-            pass
+        except Exception as exc:
+            self._log_error("slow_hw", "Slow hardware telemetry query failed", exc)
 
         self._cpu_temp_str = "Not available"
 
@@ -1395,7 +1535,7 @@ class TelemetrySampler:
         with self._lock:
             self._cpu_hist.append(cpu_pct)
             self._ram_hist.append(ram_pct)
-            self._gpu_hist.append(gpu["pct"])
+            self._gpu_hist.append(int(gpu["pct"]) if gpu["pct"] is not None else 0)
             self._disk_hist.append(disk_pct)
             self._net_down_hist.append(net_down_mbps)
             self._net_up_hist.append(net_up_mbps)
@@ -1467,19 +1607,62 @@ class TelemetrySampler:
                 },
             }
 
+    def _reset_delta_baselines(self) -> None:
+        """Re-anchor delta counters after a tray/minimized pause to prevent stale spikes."""
+        now = time.monotonic()
+        self._prev_cpu_times = _read_system_times()
+        self._prev_disk_io = self._safe_psutil_disk_io()
+        self._prev_disk_ts = now
+        self._prev_net_io = self._safe_psutil_net_io()
+        self._prev_net_pernic = self._safe_psutil_net_pernic()
+        self._prev_net_ts = now
+        self._proc_cpu_prev.clear()
+        if getattr(self._pdh, "query", None):
+            try:
+                self._pdh.collect()
+            except Exception as exc:
+                self._log_error("pdh_reset", "PDH re-prime error after resume", exc)
+
+    def set_paused(self, paused: bool) -> None:
+        """Pause or resume background hardware sampling (e.g. while hidden to tray)."""
+        new_state = bool(paused)
+        with self._pause_lock:
+            if new_state == self._paused:
+                return
+            self._paused = new_state
+            if new_state:
+                self._resume_event.clear()
+            else:
+                self._reset_delta_baselines()
+                self._resume_event.set()
+
     def _run_loop(self) -> None:
-        while not self._stop_event.wait(1.0):
+        while not self._stop_event.is_set():
+            if self._paused:
+                self._resume_event.wait()
+                continue
+            if self._stop_event.wait(1.0):
+                break
+            if self._paused:
+                continue
             try:
                 self._sample_once()
-            except Exception:
-                pass
+            except Exception as exc:
+                self._log_error("run_loop", "Telemetry sampling step failed", exc)
 
     def _run_slow_loop(self) -> None:
-        while not self._stop_event.wait(30.0):
+        while not self._stop_event.is_set():
+            if self._paused:
+                self._resume_event.wait()
+                continue
+            if self._stop_event.wait(30.0):
+                break
+            if self._paused:
+                continue
             try:
                 self._refresh_slow_hardware()
-            except Exception:
-                pass
+            except Exception as exc:
+                self._log_error("slow_loop", "Slow hardware refresh step failed", exc)
 
     def start(self) -> None:
         """Start background 1s telemetry sampling and 30s hardware/WMI refresh threads."""
@@ -1493,14 +1676,21 @@ class TelemetrySampler:
         self._slow_thread.start()
 
     def stop(self) -> None:
-        """Stop background sampling threads and release PDH/NVML handles."""
+        """Stop background sampling threads, join them, and release PDH/NVML handles."""
         self._stop_event.set()
+        self._resume_event.set()
+        cur_thread = threading.current_thread()
+        for t in (self._thread, self._slow_thread):
+            if t is not None and t is not cur_thread and t.is_alive():
+                t.join(timeout=2.5)
+        self._thread = None
+        self._slow_thread = None
         self._pdh.close()
         if self._nvml_ready and pynvml is not None:
             try:
                 pynvml.nvmlShutdown()
-            except Exception:
-                pass
+            except Exception as exc:
+                self._log_error("nvml_shutdown", "NVML shutdown error", exc, cooldown_sec=0.0)
             self._nvml_ready = False
 
     def get_snapshot(self) -> dict[str, Any]:

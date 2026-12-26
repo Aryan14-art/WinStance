@@ -416,20 +416,34 @@ function renderDayPanel(dayData) {
 async function loadWeekView(offset) {
   usageWeekOffset = Math.min(0, Number(offset) || 0);
   if (!window.pywebview?.api) return;
-  const data = await window.pywebview.api.get_usage_week(usageWeekOffset);
-  renderWeekPanel(data);
+  try {
+    const data = await window.pywebview.api.get_usage_week(usageWeekOffset);
+    renderWeekPanel(data);
+  } catch (err) {
+    showErrorToast("Could not load weekly usage history.", err);
+  }
 }
 
 async function loadDayView(dateStr) {
   if (!dateStr || !window.pywebview?.api) return;
   usageSelectedDate = dateStr;
-  const data = await window.pywebview.api.get_usage_day(dateStr);
-  renderDayPanel(data);
+  try {
+    const data = await window.pywebview.api.get_usage_day(dateStr);
+    renderDayPanel(data);
+  } catch (err) {
+    showErrorToast("Could not load daily usage breakdown.", err);
+  }
 }
 
 async function openAppHistory(exeName) {
   if (!exeName || !window.pywebview?.api) return;
-  const hist = await window.pywebview.api.get_app_history(exeName);
+  let hist;
+  try {
+    hist = await window.pywebview.api.get_app_history(exeName);
+  } catch (err) {
+    showErrorToast("Could not load app usage history.", err);
+    return;
+  }
   document.getElementById("app-modal-title").textContent = `${hist.name} (${hist.exe})`;
   document.getElementById("app-modal-sub").textContent =
     `Total: ${hist.has_at_least ? "At least " : ""}${formatDuration(hist.total_seconds)} across ${hist.days_used} recorded day${hist.days_used === 1 ? "" : "s"}`;
@@ -483,12 +497,20 @@ function formatDuration(seconds, fallbackMinutes = 0) {
   return formatMinutes(fallbackMinutes);
 }
 
-function showToast(message) {
+function showToast(message, isError = false) {
   const toast = document.getElementById("toast");
+  if (!toast) return;
   toast.textContent = message;
+  toast.classList.toggle("toast-error", Boolean(isError));
   toast.classList.remove("hidden");
   clearTimeout(window._toastTimer);
-  window._toastTimer = setTimeout(() => toast.classList.add("hidden"), 2600);
+  window._toastTimer = setTimeout(() => toast.classList.add("hidden"), isError ? 4200 : 2600);
+}
+
+function showErrorToast(fallbackMessage, err) {
+  const detail = err && typeof err === "object" ? err.message : typeof err === "string" ? err : "";
+  const msg = detail && detail.trim() ? `${fallbackMessage} (${detail.trim()})` : fallbackMessage;
+  showToast(msg, true);
 }
 
 function buildChartGridLines(w, h) {
@@ -722,16 +744,25 @@ function renderOverview(data) {
   ovGpuTitleEl.textContent = "GPU";
   ovGpuTitleEl.title = data.device.gpu || "GPU";
   const ovGpuValEl = document.getElementById("ov-gpu-pct");
+  const gpuPctAvailable = gpuAvailable && ov.gpu_pct !== null && ov.gpu_pct !== undefined;
   const gpuTooltip =
     ov.gpu_pct_tooltip ||
     (ov.gpu_pct_source === "pdh"
       ? "Busiest GPU engine, like Task Manager"
-      : "NVML fallback (Windows GPU counters unavailable)");
-  if (gpuAvailable) {
+      : ov.gpu_pct_source === "dxgi"
+        ? "Windows GPU performance counters unavailable"
+        : "NVML fallback (Windows GPU counters unavailable)");
+  if (gpuPctAvailable) {
     ovGpuValEl.textContent = `${ov.gpu_pct}%`;
     ovGpuValEl.title = gpuTooltip;
     ovGpuValEl.classList.remove("value-na");
     setRingGauge("ring-gpu", ov.gpu_pct);
+    document.getElementById("ov-gpu-temp").textContent = `Temp: ${ov.gpu_temp}`;
+  } else if (gpuAvailable) {
+    ovGpuValEl.textContent = "Not available";
+    ovGpuValEl.title = gpuTooltip;
+    ovGpuValEl.classList.add("value-na");
+    setRingGauge("ring-gpu", 0);
     document.getElementById("ov-gpu-temp").textContent = `Temp: ${ov.gpu_temp}`;
   } else {
     ovGpuValEl.textContent = "Not available";
@@ -816,11 +847,12 @@ function renderPerformance(data) {
   document.getElementById("perf-ram-meta").textContent = `${ov.ram_used_gb} / ${ov.ram_total_gb} GB`;
 
   const gpuAvailable = ov.gpu_available !== false;
+  const gpuPctAvailable = gpuAvailable && ov.gpu_pct !== null && ov.gpu_pct !== undefined;
   const gpuLabelName = perf.gpu_name || data.device.gpu;
   document.getElementById("perf-gpu-label").textContent =
     gpuLabelName && gpuLabelName !== "GPU" ? `GPU · ${gpuLabelName}` : "GPU";
   const perfGpuValEl = document.getElementById("perf-gpu-val");
-  perfGpuValEl.textContent = gpuAvailable ? `${ov.gpu_pct}%` : "Not available";
+  perfGpuValEl.textContent = gpuPctAvailable ? `${ov.gpu_pct}%` : "Not available";
   perfGpuValEl.title = gpuAvailable
     ? ov.gpu_pct_tooltip ||
       (ov.gpu_pct_source === "pdh"
@@ -829,12 +861,14 @@ function renderPerformance(data) {
           ? "Windows GPU performance counters unavailable"
           : "NVML fallback (Windows GPU counters unavailable)")
     : "No hardware GPU detected";
-  perfGpuValEl.classList.toggle("value-na", !gpuAvailable);
+  perfGpuValEl.classList.toggle("value-na", !gpuPctAvailable);
   const clockPart = perf.gpu_clock_mhz !== null && perf.gpu_clock_mhz !== undefined
     ? ` · ${perf.gpu_clock_mhz} MHz`
     : "";
+  const vramUsedText =
+    ov.gpu_vram_gb !== null && ov.gpu_vram_gb !== undefined ? ov.gpu_vram_gb : "--";
   document.getElementById("perf-gpu-meta").textContent = gpuAvailable
-    ? `${ov.gpu_vram_gb} / ${ov.gpu_vram_total_gb} GB VRAM${clockPart}`
+    ? `${vramUsedText} / ${ov.gpu_vram_total_gb} GB VRAM${clockPart}`
     : "Hardware GPU telemetry not available";
   document.getElementById("perf-gpu-temp").textContent = gpuAvailable ? ov.gpu_temp : "Not available";
 
@@ -1060,24 +1094,32 @@ async function syncCleanerAfterExternalAction(deep = false) {
 
 async function triggerOpenInExplorer(targetPath, label) {
   if (!window.pywebview?.api || !targetPath) return;
-  const res = await window.pywebview.api.open_in_explorer(targetPath);
-  if (res?.ok) {
-    showToast(res.sandbox_simulated ? `Sandbox simulated opening: ${label || res.path}` : `Opened in File Explorer: ${label || res.path}`);
-  } else if (res?.missing) {
-    await syncCleanerAfterExternalAction(false);
-    showToast("Item no longer exists on disk — removed from suggestions.");
-  } else {
-    showToast(res?.error || "Could not open path in File Explorer.");
+  try {
+    const res = await window.pywebview.api.open_in_explorer(targetPath);
+    if (res?.ok) {
+      showToast(res.sandbox_simulated ? `Sandbox simulated opening: ${label || res.path}` : `Opened in File Explorer: ${label || res.path}`);
+    } else if (res?.missing) {
+      await syncCleanerAfterExternalAction(false);
+      showToast("Item no longer exists on disk — removed from suggestions.");
+    } else {
+      showToast(res?.error || "Could not open path in File Explorer.", true);
+    }
+  } catch (err) {
+    showErrorToast("Could not open path in File Explorer.", err);
   }
 }
 
 async function triggerWindowsShortcut(shortcutKey, label) {
   if (!window.pywebview?.api) return;
-  const res = await window.pywebview.api.open_windows_settings(shortcutKey);
-  if (res?.ok) {
-    showToast(res.sandbox_simulated ? `Sandbox simulated opening: ${label}` : `Opened ${label}.`);
-  } else {
-    showToast(res?.error || `Could not open ${label}.`);
+  try {
+    const res = await window.pywebview.api.open_windows_settings(shortcutKey);
+    if (res?.ok) {
+      showToast(res.sandbox_simulated ? `Sandbox simulated opening: ${label}` : `Opened ${label}.`);
+    } else {
+      showToast(res?.error || `Could not open ${label}.`, true);
+    }
+  } catch (err) {
+    showErrorToast(`Could not open ${label}.`, err);
   }
 }
 
@@ -1219,12 +1261,18 @@ function renderScannedFoldersModal(cleaner) {
       customWrap.querySelectorAll(".custom-folder-remove").forEach((btn) => {
         btn.addEventListener("click", async () => {
           if (!window.pywebview?.api?.remove_advisor_custom_folder) return;
-          const res = await window.pywebview.api.remove_advisor_custom_folder(btn.dataset.removeCustom);
-          if (res?.ok && state) {
-            state.settings = { ...state.settings, advisor_custom_folders: res.advisor_custom_folders || [] };
-            if (res.cleaner) state.cleaner = res.cleaner;
-            renderCleaner(state);
-            showToast("Removed custom folder.");
+          try {
+            const res = await window.pywebview.api.remove_advisor_custom_folder(btn.dataset.removeCustom);
+            if (res?.ok && state) {
+              state.settings = { ...state.settings, advisor_custom_folders: res.advisor_custom_folders || [] };
+              if (res.cleaner) state.cleaner = res.cleaner;
+              renderCleaner(state);
+              showToast("Removed custom folder.");
+            } else if (res?.error) {
+              showToast(res.error, true);
+            }
+          } catch (err) {
+            showErrorToast("Could not remove custom folder.", err);
           }
         });
       });
@@ -1428,17 +1476,21 @@ function renderCleaner(data) {
 
 async function loadCleanerPage(page) {
   if (!window.pywebview?.api || !state?.cleaner?.scanned) return;
-  const paged = await window.pywebview.api.query_advisor_view(
-    page,
-    CLEANER_PAGE_SIZE,
-    cleanerCategory,
-    advisorSearch,
-    advisorMinAgeDays,
-    advisorMinSizeMb,
-    advisorSortBy
-  );
-  state.cleaner = paged;
-  renderCleaner(state);
+  try {
+    const paged = await window.pywebview.api.query_advisor_view(
+      page,
+      CLEANER_PAGE_SIZE,
+      cleanerCategory,
+      advisorSearch,
+      advisorMinAgeDays,
+      advisorMinSizeMb,
+      advisorSortBy
+    );
+    state.cleaner = paged;
+    renderCleaner(state);
+  } catch (err) {
+    showErrorToast("Could not update suggestions list.", err);
+  }
 }
 
 function applyMaximizeUI(maximized) {
@@ -1752,61 +1804,85 @@ function wireEvents() {
   });
 
   document.getElementById("btn-theme-cycle")?.addEventListener("click", async () => {
+    const prev = currentTheme;
     const idx = THEME_ORDER.indexOf(currentTheme);
     const next = THEME_ORDER[(idx + 1) % THEME_ORDER.length];
     applyTheme(next);
-    if (window.pywebview?.api?.set_theme) {
-      await window.pywebview.api.set_theme(next);
+    try {
+      if (window.pywebview?.api?.set_theme) {
+        await window.pywebview.api.set_theme(next);
+      }
+      showToast(`Theme: ${THEME_LABELS[next]}`);
+    } catch (err) {
+      applyTheme(prev);
+      showErrorToast("Could not save theme setting.", err);
     }
-    showToast(`Theme: ${THEME_LABELS[next]}`);
   });
 
   document.getElementById("usg-idle-select")?.addEventListener("change", async (e) => {
     const mins = Number(e.target.value || 5);
     if (window.pywebview?.api?.set_idle_threshold_min) {
-      const res = await window.pywebview.api.set_idle_threshold_min(mins);
-      const applied = res?.idle_threshold_min || mins;
-      if (state?.usage) state.usage.idle_threshold_min = applied;
-      if (state?.settings) state.settings.idle_threshold_min = applied;
-      const metaEl = document.getElementById("ov-screen-meta");
-      if (metaEl) metaEl.textContent = `Excludes idle (≥${applied}m), locked & sleep`;
-      showToast(`Idle cutoff updated to ${applied} minutes.`);
+      try {
+        const res = await window.pywebview.api.set_idle_threshold_min(mins);
+        const applied = res?.idle_threshold_min || mins;
+        if (state?.usage) state.usage.idle_threshold_min = applied;
+        if (state?.settings) state.settings.idle_threshold_min = applied;
+        const metaEl = document.getElementById("ov-screen-meta");
+        if (metaEl) metaEl.textContent = `Excludes idle (≥${applied}m), locked & sleep`;
+        showToast(`Idle cutoff updated to ${applied} minutes.`);
+      } catch (err) {
+        showErrorToast("Could not update idle cutoff.", err);
+      }
     }
   });
 
   document.getElementById("btn-export-usage")?.addEventListener("click", async () => {
     if (!window.pywebview?.api?.export_usage_csv) return;
-    const res = await window.pywebview.api.export_usage_csv();
-    if (res?.ok) {
-      showToast(`Exported ${res.days} days (${res.rows} rows) to Downloads.`);
-    } else {
-      showToast(res?.error || "Could not export usage CSV.");
+    try {
+      const res = await window.pywebview.api.export_usage_csv();
+      if (res?.ok) {
+        showToast(`Exported ${res.days} days (${res.rows} rows) to Downloads.`);
+      } else {
+        showToast(res?.error || "Could not export usage CSV.", true);
+      }
+    } catch (err) {
+      showErrorToast("Could not export usage CSV.", err);
     }
   });
 
   document.getElementById("advisor-threshold-select")?.addEventListener("change", async (e) => {
     const mb = Number(e.target.value || 50);
     if (!window.pywebview?.api?.set_advisor_large_file_mb) return;
-    const res = await window.pywebview.api.set_advisor_large_file_mb(mb);
-    if (res?.ok && state) {
-      state.settings = { ...state.settings, advisor_large_file_mb: res.advisor_large_file_mb };
-      if (res.cleaner) state.cleaner = res.cleaner;
-      renderCleaner(state);
-      showToast(`Large-file threshold set to ${res.advisor_large_file_mb} MB.`);
+    try {
+      const res = await window.pywebview.api.set_advisor_large_file_mb(mb);
+      if (res?.ok && state) {
+        state.settings = { ...state.settings, advisor_large_file_mb: res.advisor_large_file_mb };
+        if (res.cleaner) state.cleaner = res.cleaner;
+        renderCleaner(state);
+        showToast(`Large-file threshold set to ${res.advisor_large_file_mb} MB.`);
+      } else if (res?.error) {
+        showToast(res.error, true);
+      }
+    } catch (err) {
+      showErrorToast("Could not update file size threshold.", err);
     }
   });
 
   async function handleAddCustomFolder() {
     if (!window.pywebview?.api?.pick_advisor_custom_folder) return;
-    const res = await window.pywebview.api.pick_advisor_custom_folder();
-    if (res?.cancelled) return;
-    if (res?.ok && state) {
-      state.settings = { ...state.settings, advisor_custom_folders: res.advisor_custom_folders || [] };
-      if (res.cleaner) state.cleaner = res.cleaner;
-      renderCleaner(state);
-      showToast(`Added scan folder: ${res.added}`);
-    } else if (res?.error) {
-      showToast(res.error);
+    try {
+      const res = await window.pywebview.api.pick_advisor_custom_folder();
+      if (res?.cancelled) return;
+      if (res?.ok && state) {
+        state.settings = { ...state.settings, advisor_custom_folders: res.advisor_custom_folders || [] };
+        if (res.cleaner) state.cleaner = res.cleaner;
+        renderCleaner(state);
+        showToast(`Added scan folder: ${res.added}`);
+      } else {
+        showToast(res?.error || "Could not add custom scan folder.", true);
+      }
+    } catch (err) {
+      showErrorToast("Could not add custom scan folder.", err);
     }
   }
 
@@ -1819,9 +1895,19 @@ function wireEvents() {
 
   document.getElementById("toggle-startup").addEventListener("change", async (e) => {
     if (!window.pywebview?.api) return;
-    const res = await window.pywebview.api.set_start_with_windows(e.target.checked);
-    e.target.checked = Boolean(res.start_with_windows);
-    showToast(res.note);
+    const desired = Boolean(e.target.checked);
+    try {
+      const res = await window.pywebview.api.set_start_with_windows(desired);
+      e.target.checked = Boolean(res?.start_with_windows);
+      if (res?.error) {
+        showToast(res.error, true);
+      } else {
+        showToast(res?.note || "Updated startup preference.");
+      }
+    } catch (err) {
+      e.target.checked = !desired;
+      showErrorToast("Could not update startup setting.", err);
+    }
   });
 
   document.getElementById("btn-open-rbin-settings")?.addEventListener("click", () => {
@@ -1902,6 +1988,10 @@ function wireEvents() {
     btn.textContent = "Scanning...";
     try {
       const cleanerResult = await window.pywebview.api.scan_cleaner(CLEANER_PAGE_SIZE);
+      if (cleanerResult?.error) {
+        showToast(cleanerResult.error, true);
+        return;
+      }
       inspectedCleanerId = null;
       cleanerCategory = "All";
       advisorSearch = "";
@@ -1924,6 +2014,8 @@ function wireEvents() {
       }
       const total = cleanerResult.summary?.total_items ?? cleanerResult.total_matching ?? 0;
       showToast(`Advisor scan complete: ${total.toLocaleString()} suggestions found.`);
+    } catch (err) {
+      showErrorToast("Storage Advisor scan failed.", err);
     } finally {
       btn.disabled = false;
       btn.textContent = "Scan Suggestions";
@@ -1951,48 +2043,61 @@ function wireEvents() {
   document.getElementById("btn-detail-dismiss")?.addEventListener("click", async () => {
     const item = getInspectedAdvisorItem();
     if (!item || !window.pywebview?.api) return;
-    const updated = await window.pywebview.api.dismiss_advisor_item(
-      item.id,
-      cleanerPage,
-      CLEANER_PAGE_SIZE,
-      cleanerCategory,
-      advisorSearch,
-      advisorMinAgeDays,
-      advisorMinSizeMb,
-      advisorSortBy
-    );
-    inspectedCleanerId = null;
-    if (state) {
-      state.cleaner = updated;
-      renderCleaner(state);
+    try {
+      const updated = await window.pywebview.api.dismiss_advisor_item(
+        item.id,
+        cleanerPage,
+        CLEANER_PAGE_SIZE,
+        cleanerCategory,
+        advisorSearch,
+        advisorMinAgeDays,
+        advisorMinSizeMb,
+        advisorSortBy
+      );
+      inspectedCleanerId = null;
+      if (state) {
+        state.cleaner = updated;
+        renderCleaner(state);
+      }
+      showToast(`Ignored "${item.name}" across restarts.`);
+    } catch (err) {
+      showErrorToast("Could not ignore suggestion.", err);
     }
-    showToast(`Ignored "${item.name}" across restarts.`);
   });
 
   document.getElementById("btn-restore-dismissed")?.addEventListener("click", async () => {
     if (!window.pywebview?.api) return;
-    const updated = await window.pywebview.api.restore_dismissed_advisor_items(
-      1,
-      CLEANER_PAGE_SIZE,
-      cleanerCategory,
-      advisorSearch,
-      advisorMinAgeDays,
-      advisorMinSizeMb,
-      advisorSortBy
-    );
-    if (state) {
-      state.cleaner = updated;
-      renderCleaner(state);
+    try {
+      const updated = await window.pywebview.api.restore_dismissed_advisor_items(
+        1,
+        CLEANER_PAGE_SIZE,
+        cleanerCategory,
+        advisorSearch,
+        advisorMinAgeDays,
+        advisorMinSizeMb,
+        advisorSortBy
+      );
+      if (state) {
+        state.cleaner = updated;
+        renderCleaner(state);
+      }
+      showToast("Restored ignored suggestions.");
+    } catch (err) {
+      showErrorToast("Could not restore ignored suggestions.", err);
     }
-    showToast("Restored ignored suggestions.");
   });
 
   document.getElementById("btn-view-log").addEventListener("click", async () => {
     if (window.pywebview?.api) {
-      const logData = await window.pywebview.api.get_cleaner_log();
-      document.getElementById("log-modal-path").textContent = logData.path || "";
-      document.getElementById("log-modal-lines").textContent =
-        logData.lines && logData.lines.length ? logData.lines.join("\n") : "No cleaner actions logged yet.";
+      try {
+        const logData = await window.pywebview.api.get_cleaner_log();
+        document.getElementById("log-modal-path").textContent = logData.path || "";
+        document.getElementById("log-modal-lines").textContent =
+          logData.lines && logData.lines.length ? logData.lines.join("\n") : "No cleaner actions logged yet.";
+      } catch (err) {
+        showErrorToast("Could not load cleaner log.", err);
+        return;
+      }
     }
     openModal("log-modal", "#btn-ok-log");
   });
