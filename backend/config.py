@@ -3,17 +3,21 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import shutil
 import sqlite3
 import sys
+import threading
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
+
+_SETTINGS_LOCK = threading.RLock()
 
 APP_NAME = "WinStance"
 LEGACY_APP_NAME = "LaptopManager"
 APP_TITLE = "WinStance"
-APP_VERSION = "v1.0.0"
+APP_VERSION = "v1.0.1"
 DEFAULT_WIDTH = 780
 DEFAULT_HEIGHT = 540
 MIN_WIDTH = 480
@@ -98,29 +102,88 @@ def default_settings() -> dict[str, Any]:
     }
 
 
-def load_settings() -> dict[str, Any]:
-    """Load settings from disk, falling back cleanly to defaults."""
+def _is_finite_number(val: Any) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val))
+
+
+def _coerce_optional_coord(val: Any, default: Any) -> Any:
+    if val is None:
+        return None
+    return int(round(float(val))) if _is_finite_number(val) else default
+
+
+def _coerce_dimension(val: Any, minimum: int, default: int) -> int:
+    if not _is_finite_number(val):
+        return default
+    iv = int(round(float(val)))
+    return iv if iv >= minimum else default
+
+
+def _coerce_str_list(val: Any, default: list[str]) -> list[str]:
+    if not isinstance(val, list):
+        return list(default)
+    return [item for item in val if isinstance(item, str)]
+
+
+def _coerce_str_dict(val: Any, default: dict[str, str]) -> dict[str, str]:
+    if not isinstance(val, dict):
+        return dict(default)
+    return {k: v for k, v in val.items() if isinstance(k, str) and isinstance(v, str)}
+
+
+_SETTING_VALIDATORS: dict[str, Callable[[Any, Any], Any]] = {
+    "window_x": _coerce_optional_coord,
+    "window_y": _coerce_optional_coord,
+    "window_width": lambda v, d: _coerce_dimension(v, MIN_WIDTH, d),
+    "window_height": lambda v, d: _coerce_dimension(v, MIN_HEIGHT, d),
+    "start_with_windows": lambda v, d: v if isinstance(v, bool) else d,
+    "theme": lambda v, d: v if isinstance(v, str) and v in VALID_THEMES else d,
+    "idle_threshold_min": lambda v, d: (
+        v if isinstance(v, int) and not isinstance(v, bool) and v in VALID_IDLE_MINUTES else d
+    ),
+    "advisor_large_file_mb": lambda v, d: (
+        v if isinstance(v, int) and not isinstance(v, bool) and v in VALID_LARGE_FILE_MBS else d
+    ),
+    "ignored_advisor_ids": _coerce_str_list,
+    "ignored_advisor_labels": _coerce_str_dict,
+    "advisor_custom_folders": _coerce_str_list,
+}
+
+
+def sanitize_settings(raw: Any) -> dict[str, Any]:
+    """Return validated settings dictionary, falling back per-key to defaults on invalid values."""
     settings = default_settings()
-    try:
-        path = get_settings_path(create=False)
-        if not path.exists():
-            return settings
-        raw = json.loads(path.read_text(encoding="utf-8"))
-        if isinstance(raw, dict):
-            for key in settings:
-                if key in raw:
-                    settings[key] = raw[key]
-    except (OSError, json.JSONDecodeError):
-        pass
+    if not isinstance(raw, dict):
+        return settings
+    for key, default_val in settings.items():
+        if key in raw:
+            validator = _SETTING_VALIDATORS.get(key)
+            settings[key] = validator(raw[key], default_val) if validator else raw[key]
     return settings
+
+
+def load_settings() -> dict[str, Any]:
+    """Load settings from disk, falling back cleanly to per-key defaults on corrupt bytes or bad types."""
+    with _SETTINGS_LOCK:
+        try:
+            path = get_settings_path(create=False)
+            if not path.exists():
+                return default_settings()
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            return sanitize_settings(raw)
+        except (OSError, UnicodeError, json.JSONDecodeError, ValueError):
+            return default_settings()
 
 
 def save_settings(updates: dict[str, Any]) -> dict[str, Any]:
     """Merge updates into settings and persist them locally."""
-    settings = load_settings()
-    settings.update(updates)
-    path = get_settings_path()
-    tmp_path = path.with_suffix(".tmp")
-    tmp_path.write_text(json.dumps(settings, indent=2), encoding="utf-8")
-    tmp_path.replace(path)
-    return settings
+    with _SETTINGS_LOCK:
+        settings = load_settings()
+        if isinstance(updates, dict):
+            settings.update(updates)
+        settings = sanitize_settings(settings)
+        path = get_settings_path()
+        tmp_path = path.with_suffix(".tmp")
+        tmp_path.write_text(json.dumps(settings, indent=2), encoding="utf-8")
+        tmp_path.replace(path)
+        return settings

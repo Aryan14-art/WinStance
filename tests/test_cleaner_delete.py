@@ -315,6 +315,24 @@ class StorageAdvisorBehaviorTests(unittest.TestCase):
             tel.stop()
             usg.stop()
 
+    def test_append_cleaner_log_rotates_over_512kb(self) -> None:
+        from backend.cleaner import CLEANER_LOG_MAX_BYTES, append_cleaner_log, read_cleaner_log
+
+        self.assertEqual(CLEANER_LOG_MAX_BYTES, 512 * 1024)
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            log_file = tmp_dir / "cleaner.log"
+            log_file.write_bytes(b"X" * (CLEANER_LOG_MAX_BYTES + 64))
+
+            append_cleaner_log("TEST_ROTATE", "rotated cleanly", log_path=log_file)
+            backup = tmp_dir / "cleaner.log.1"
+            self.assertTrue(backup.exists())
+            self.assertGreater(backup.stat().st_size, CLEANER_LOG_MAX_BYTES)
+            self.assertLess(log_file.stat().st_size, 4096)
+            lines = read_cleaner_log(limit=10, log_path=log_file)
+            self.assertEqual(len(lines), 1)
+            self.assertIn("TEST_ROTATE: rotated cleanly", lines[0])
+
 
 if __name__ == "__main__":
     unittest.main()

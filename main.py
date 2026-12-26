@@ -136,6 +136,8 @@ class AppRuntime:
 
     def _push_ui_paused(self, paused: bool) -> None:
         self._ui_paused = bool(paused)
+        if getattr(self, "telemetry", None) is not None:
+            self.telemetry.set_paused(self._ui_paused)
         win = self.window
         if not win or self.quitting:
             return
@@ -217,8 +219,10 @@ class AppRuntime:
             s = load_settings()
             rw = max(MIN_WIDTH, int(s.get("window_width") or DEFAULT_WIDTH))
             rh = max(MIN_HEIGHT, int(s.get("window_height") or DEFAULT_HEIGHT))
-            rx = int(s.get("window_x") or 80)
-            ry = int(s.get("window_y") or 60)
+            raw_x = s.get("window_x")
+            raw_y = s.get("window_y")
+            rx = int(raw_x) if raw_x is not None else 80
+            ry = int(raw_y) if raw_y is not None else 60
 
         rx, ry = clamp_window_position(rx, ry, rw, rh)
         scale = get_hwnd_scale(hwnd)

@@ -1,7 +1,7 @@
 ; Inno Setup script for WinStance (per-user install, no admin rights required)
 
 #define MyAppName "WinStance"
-#define MyAppVersion "1.0.0"
+#define MyAppVersion "1.0.1"
 #define MyAppExeName "WinStance.exe"
 
 [Setup]
@@ -21,6 +21,7 @@ Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
 CloseApplications=yes
+AppMutex=Local\WinStanceMutex
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
@@ -46,6 +47,8 @@ var
 begin
   if CurUninstallStep = usPostUninstall then
   begin
+    RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'WinStance');
+    RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'Laptop Manager');
     DataDir := ExpandConstant('{localappdata}\WinStance');
     if DirExists(DataDir) then
     begin

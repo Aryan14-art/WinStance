@@ -66,8 +66,8 @@ Output is built in `dist\WinStance\WinStance.exe`. See [`RELEASE.md`](RELEASE.md
 
 ## Install
 
-- **Installer (recommended)**: Run `WinStance-Setup-v1.0.0.exe` built from [`installer/WinStance.iss`](installer/WinStance.iss). Installs per-user under `%LOCALAPPDATA%\Programs\WinStance` without administrator rights and creates a Start Menu shortcut. Uninstalling asks before removing `%LOCALAPPDATA%\WinStance` data and defaults to keeping it.
-- **Portable**: Extract the `WinStance` release `.zip` anywhere and launch `WinStance.exe`.
+- **Portable (GitHub Releases)**: Download and extract `WinStance-v1.0.1-win64-portable.zip` from GitHub Releases anywhere and launch `WinStance.exe`.
+- **Installer (build locally)**: Compile [`installer/WinStance.iss`](installer/WinStance.iss) with Inno Setup to create `WinStance-Setup-v1.0.1.exe`. It installs per-user under `%LOCALAPPDATA%\Programs\WinStance` without administrator rights, creates a Start Menu shortcut, removes any WinStance startup registry entry on uninstall, and asks before deleting `%LOCALAPPDATA%\WinStance` data (defaulting to keeping it).
 
 ## Known Limits & Accuracy Notes
 
