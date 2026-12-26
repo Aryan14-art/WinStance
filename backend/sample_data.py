@@ -44,7 +44,7 @@ def get_stage1_dashboard() -> dict[str, Any]:
     today_uptime_min = today_row["uptime_minutes"]
 
     return {
-        "stage": "v1.0.1 · Sample Data",
+        "stage": "v1.0.2 · Sample Data",
         "device": {
             "model": "Windows PC",
             "cpu": "System Processor",

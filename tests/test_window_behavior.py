@@ -310,8 +310,8 @@ class WindowAndThemeTests(unittest.TestCase):
         html = Path("ui/index.html").read_text(encoding="utf-8")
         js = Path("ui/app.js").read_text(encoding="utf-8")
         css = Path("ui/styles.css").read_text(encoding="utf-8")
-        self.assertIn("v1.0.1", html)
-        self.assertEqual(APP_VERSION, "v1.0.1")
+        self.assertIn("v1.0.2", html)
+        self.assertEqual(APP_VERSION, "v1.0.2")
         self.assertIn("WinStance", html)
         self.assertNotIn("Stage 6", html)
         self.assertIn("Awake time", html)
@@ -1228,6 +1228,17 @@ class WindowAndThemeTests(unittest.TestCase):
         spec = Path("WinStance.spec").read_text(encoding="utf-8")
         self.assertNotIn("upx=True", spec)
         self.assertGreaterEqual(spec.count("upx=False"), 2)
+        self.assertIn("WinStance.exe.config", spec)
+
+        import xml.etree.ElementTree as ET
+
+        exe_cfg = Path("WinStance.exe.config")
+        self.assertTrue(exe_cfg.exists())
+        root = ET.fromstring(exe_cfg.read_text(encoding="utf-8"))
+        remote_el = root.find("./runtime/loadFromRemoteSources")
+        self.assertIsNotNone(remote_el)
+        assert remote_el is not None
+        self.assertEqual(remote_el.attrib.get("enabled"), "true")
 
         readme = Path("README.md").read_text(encoding="utf-8")
         self.assertIn("Portable (GitHub Releases)", readme)

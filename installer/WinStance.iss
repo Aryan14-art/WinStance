@@ -1,7 +1,7 @@
 ; Inno Setup script for WinStance (per-user install, no admin rights required)
 
 #define MyAppName "WinStance"
-#define MyAppVersion "1.0.1"
+#define MyAppVersion "1.0.2"
 #define MyAppExeName "WinStance.exe"
 
 [Setup]

@@ -21,7 +21,7 @@ Verify `dist\WinStance\WinStance.exe` exists and launch/check cleanly only again
 ## 3. Create Portable Zip Archive
 
 ```powershell
-$version = "v1.0.1"
+$version = "v1.0.2"
 Compress-Archive -Path ".\dist\WinStance\*" -DestinationPath ".\dist\WinStance-$version-win64-portable.zip" -Force
 ```
 
@@ -31,16 +31,16 @@ Compress-Archive -Path ".\dist\WinStance\*" -DestinationPath ".\dist\WinStance-$
 iscc .\installer\WinStance.iss
 ```
 
-Produces `dist\WinStance-Setup-v1.0.1.exe` (per-user install, no admin rights required).
+Produces `dist\WinStance-Setup-v1.0.2.exe` (per-user install, no admin rights required).
 
 ## 5. Generate SHA-256 Checksums
 
 ```powershell
 Get-FileHash -Path ".\dist\WinStance-$version-win64-portable.zip" -Algorithm SHA256 | Format-List
-Get-FileHash -Path ".\dist\WinStance-Setup-v1.0.1.exe" -Algorithm SHA256 | Format-List
+Get-FileHash -Path ".\dist\WinStance-Setup-v1.0.2.exe" -Algorithm SHA256 | Format-List
 ```
 
-Save the hash output alongside release assets (`WinStance-v1.0.1-SHA256.txt`) so users can verify downloads:
+Save the hash output alongside release assets (`WinStance-v1.0.2-SHA256.txt`) so users can verify downloads:
 
 ```powershell
 (Get-FileHash ".\dist\WinStance-$version-win64-portable.zip" -Algorithm SHA256).Hash

@@ -54,3 +54,10 @@ coll = COLLECT(
     upx_exclude=[],
     name='WinStance',
 )
+
+import shutil as _shutil
+
+_shutil.copy2(
+    os.path.join(ROOT_DIR, 'WinStance.exe.config'),
+    os.path.join(DISTPATH, 'WinStance', 'WinStance.exe.config'),
+)
