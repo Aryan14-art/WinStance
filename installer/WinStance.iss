@@ -14,7 +14,7 @@ DefaultGroupName={#MyAppName}
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
 OutputDir=..\dist
-OutputBaseFilename=WinStance-Setup-v{#MyAppVersion}
+OutputBaseFilename=WinStance-Setup
 SetupIconFile=..\assets\app.ico
 UninstallDisplayIcon={app}\{#MyAppExeName}
 Compression=lzma2
@@ -52,11 +52,11 @@ begin
     DataDir := ExpandConstant('{localappdata}\WinStance');
     if DirExists(DataDir) then
     begin
-      if MsgBox(
+      if SuppressibleMsgBox(
         'Do you also want to delete your local WinStance usage database, logs, and settings in:' + #13#10 +
         DataDir + #13#10#13#10 +
         'Choose No (recommended) to keep your data.',
-        mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then
+        mbConfirmation, MB_YESNO or MB_DEFBUTTON2, IDNO) = IDYES then
       begin
         DelTree(DataDir, True, True, True);
       end;

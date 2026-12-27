@@ -31,13 +31,13 @@ Compress-Archive -Path ".\dist\WinStance\*" -DestinationPath ".\dist\WinStance-$
 iscc .\installer\WinStance.iss
 ```
 
-Produces `dist\WinStance-Setup-v1.0.2.exe` (per-user install, no admin rights required).
+Produces `dist\WinStance-Setup.exe` (per-user install, no admin rights required).
 
 ## 5. Generate SHA-256 Checksums
 
 ```powershell
 Get-FileHash -Path ".\dist\WinStance-$version-win64-portable.zip" -Algorithm SHA256 | Format-List
-Get-FileHash -Path ".\dist\WinStance-Setup-v1.0.2.exe" -Algorithm SHA256 | Format-List
+Get-FileHash -Path ".\dist\WinStance-Setup.exe" -Algorithm SHA256 | Format-List
 ```
 
 Save the hash output alongside release assets (`WinStance-v1.0.2-SHA256.txt`) so users can verify downloads:

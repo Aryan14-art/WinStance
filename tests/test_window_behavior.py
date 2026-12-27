@@ -1221,6 +1221,9 @@ class WindowAndThemeTests(unittest.TestCase):
 
     def test_installer_spec_and_readme_release_safety_checks(self) -> None:
         iss = Path("installer/WinStance.iss").read_text(encoding="utf-8")
+        self.assertIn("OutputBaseFilename=WinStance-Setup", iss)
+        self.assertNotIn("OutputBaseFilename=WinStance-Setup-v", iss)
+        self.assertIn("SuppressibleMsgBox(", iss)
         self.assertIn(r"AppMutex=Local\WinStanceMutex", iss)
         self.assertIn(r"RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'WinStance')", iss)
         self.assertIn(r"RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'Laptop Manager')", iss)
@@ -1241,8 +1244,14 @@ class WindowAndThemeTests(unittest.TestCase):
         self.assertEqual(remote_el.attrib.get("enabled"), "true")
 
         readme = Path("README.md").read_text(encoding="utf-8")
+        self.assertIn("https://github.com/Aryan14-art/WinStance/releases/latest/download/WinStance-Setup.exe", readme)
+        self.assertIn("SmartScreen", readme)
+        self.assertNotIn("disable SmartScreen", readme.lower())
         self.assertIn("Portable (GitHub Releases)", readme)
-        self.assertIn("Installer (build locally)", readme)
+
+        release_doc = Path("RELEASE.md").read_text(encoding="utf-8")
+        self.assertIn("WinStance-Setup.exe", release_doc)
+        self.assertNotIn("WinStance-Setup-v1.0.2.exe", release_doc)
 
 
 if __name__ == "__main__":

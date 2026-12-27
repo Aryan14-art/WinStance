@@ -7,6 +7,10 @@
 
 A lightweight, privacy-first Windows 10/11 desktop utility for real-time hardware telemetry (CPU, Memory, NVIDIA/AMD/Intel GPU, Disk, Network, Battery), accurate Digital Wellbeing screen-time tracking, drive capacity overview, and a read-only Storage Advisor — built with Python, `pywebview` (Microsoft Edge WebView2), and native Win32 APIs for both laptops and desktop PCs.
 
+**[Download for Windows (WinStance-Setup.exe)](https://github.com/Aryan14-art/WinStance/releases/latest/download/WinStance-Setup.exe)** — Per-user Windows installer (no administrator rights required).
+
+> **Note on Windows SmartScreen:** Because `WinStance-Setup.exe` is an open-source build without a paid code-signing certificate, Windows SmartScreen may show an *"unrecognized app"* prompt on first launch. Click **More info** → **Run anyway** to install. You can verify the download checksum in the release's `SHA256.txt` or build from source below.
+
 ## Features
 
 - **Overview**: Live CPU, Memory, universal GPU (NVIDIA/AMD/Intel via DXGI + PDH, with NVML when available), and Disk Active Time ring gauges, 60-second CPU & RAM history, top processes by private working set and CPU, Battery status & health (automatically showing live **Network** Down/Up Mbps on desktop PCs without a battery), Today's Active Screen Time & Windows uptime, Primary Drive bar with low-space alerts, theme switcher (**Dark / Light / High Contrast**), and optional "Start with Windows" tray launch.
@@ -66,8 +70,8 @@ Output is built in `dist\WinStance\WinStance.exe`. See [`RELEASE.md`](RELEASE.md
 
 ## Install
 
+- **Installer (recommended)**: Download and run [`WinStance-Setup.exe`](https://github.com/Aryan14-art/WinStance/releases/latest/download/WinStance-Setup.exe) (or compile [`installer/WinStance.iss`](installer/WinStance.iss) locally with Inno Setup). Installs per-user under `%LOCALAPPDATA%\Programs\WinStance` without administrator rights, creates a Start Menu shortcut, cleans up WinStance's startup registry entry on uninstall, and asks before removing `%LOCALAPPDATA%\WinStance` data (defaulting to keeping it).
 - **Portable (GitHub Releases)**: Download and extract `WinStance-v1.0.2-win64-portable.zip` from GitHub Releases anywhere and launch `WinStance.exe`.
-- **Installer (build locally)**: Compile [`installer/WinStance.iss`](installer/WinStance.iss) with Inno Setup to create `WinStance-Setup-v1.0.2.exe`. It installs per-user under `%LOCALAPPDATA%\Programs\WinStance` without administrator rights, creates a Start Menu shortcut, removes any WinStance startup registry entry on uninstall, and asks before deleting `%LOCALAPPDATA%\WinStance` data (defaulting to keeping it).
 
 ## Known Limits & Accuracy Notes
 
